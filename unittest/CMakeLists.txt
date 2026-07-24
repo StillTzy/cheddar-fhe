@@ -7,13 +7,6 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(googletest)
 
-FetchContent_Declare(
-  jsoncpp
-  GIT_REPOSITORY https://github.com/nlohmann/json.git
-  GIT_TAG v3.11.3
-)
-FetchContent_MakeAvailable(jsoncpp)
-
 add_compile_definitions(
   PARAM_DIR="${CMAKE_CURRENT_BINARY_DIR}"
 )

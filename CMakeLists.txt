@@ -6,7 +6,9 @@ set (CMAKE_CXX_STANDARD 17)
 set (CMAKE_CUDA_STANDARD 17)
 set (CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-set (CMAKE_CUDA_ARCHITECTURES 60 61 70 75 80 86 89 90)
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+  set(CMAKE_CUDA_ARCHITECTURES 60 61 70 75 80 86 89 90)
+endif()
 
 # Automatically detect the CUDA architecture
 #if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -31,9 +33,19 @@ message(STATUS "RMM source dir: ${rmm_SOURCE_DIR}")
 # options
 option(ENABLE_EXTENSION "Enable extension sources" ON)
 option(BUILD_UNITTEST "Build unit tests" ON)
+option(BUILD_MOE_EXAMPLE "Build the MoE routing example" OFF)
 option(USE_GMP "Use GMP instead of libtommath" OFF)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+if(BUILD_UNITTEST OR BUILD_MOE_EXAMPLE)
+  FetchContent_Declare(
+    jsoncpp
+    GIT_REPOSITORY https://github.com/nlohmann/json.git
+    GIT_TAG v3.11.3
+  )
+  FetchContent_MakeAvailable(jsoncpp)
 endif()
 
 # source files
@@ -111,4 +123,11 @@ target_compile_options(cheddar PRIVATE
 if (BUILD_UNITTEST)
   message(STATUS "Building unit tests")
   add_subdirectory(unittest)
+endif()
+
+if (BUILD_MOE_EXAMPLE)
+  if (NOT ENABLE_EXTENSION)
+    message(FATAL_ERROR "BUILD_MOE_EXAMPLE requires ENABLE_EXTENSION=ON")
+  endif()
+  add_subdirectory(example/moe)
 endif()

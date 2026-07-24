@@ -1,0 +1,79 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "UserInterface.h"
+#include "extension/StripedMatrix.h"
+
+namespace cheddar::moe::utils {
+
+using Word = std::uint32_t;
+using Ct = Ciphertext<Word>;
+
+int Level(const Context<Word>& context, const Ct& value);
+
+class MatrixBuilder {
+ public:
+  explicit MatrixBuilder(int dimension);
+
+  void Add(int target, int source, double coefficient);
+  StripedMatrix Finish();
+
+ private:
+  StripedMatrix matrix_;
+};
+
+class PreparedTransform {
+ public:
+  PreparedTransform(ConstContextPtr<Word> context, StripedMatrix matrix,
+                    int input_level);
+  ~PreparedTransform();
+
+  PreparedTransform(const PreparedTransform&) = delete;
+  PreparedTransform& operator=(const PreparedTransform&) = delete;
+
+  void AddRequiredRotations(EvkRequest& request) const;
+  void Evaluate(ConstContextPtr<Word> context, Ct& result, const Ct& input,
+                const EvkMap<Word>& keys) const;
+
+ private:
+  class Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+class CkksOps {
+ public:
+  CkksOps(ConstContextPtr<Word> context,
+          const UserInterface<Word>& interface);
+
+  void AddScalar(Ct& value, double scalar) const;
+  void AddVector(Ct& value, const std::vector<Complex>& message) const;
+  void Negate(Ct& value) const;
+  void MultiplyScalarAndRescale(Ct& value, double scalar) const;
+  void MultiplyPlainAndRescale(Ct& value,
+                               const std::vector<Complex>& message) const;
+  void LevelDownInplace(Ct& value, int target_level) const;
+  void Accumulate(Ct& accumulator, std::uint8_t& initialized,
+                  Ct contribution) const;
+
+  void AddReplicationRotations(EvkRequest& request, std::size_t num_slots,
+                               std::size_t rows, std::size_t columns,
+                               int level) const;
+  void Replicate(Ct& value, std::size_t num_slots, std::size_t first_step,
+                 std::size_t limit) const;
+
+ private:
+  ConstContextPtr<Word> context_;
+  const UserInterface<Word>& interface_;
+};
+
+std::vector<Complex> ApplyPlain(const StripedMatrix& matrix,
+                                const std::vector<Complex>& input);
+std::vector<Complex> ReplicatePlain(std::vector<Complex> value,
+                                    std::size_t first_step,
+                                    std::size_t limit);
+
+}  // namespace cheddar::moe::utils
