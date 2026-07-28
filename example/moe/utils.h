@@ -7,10 +7,11 @@
 
 #include "UserInterface.h"
 #include "extension/StripedMatrix.h"
+#include "word.h"
 
 namespace cheddar::moe::utils {
 
-using Word = std::uint32_t;
+using Word = RoutingWord;
 using Ct = Ciphertext<Word>;
 
 int Level(const Context<Word>& context, const Ct& value);

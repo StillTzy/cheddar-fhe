@@ -146,10 +146,15 @@ void CkksOps::MultiplyPlainAndRescale(
 }
 
 void CkksOps::LevelDownInplace(Ct& value, int target_level) const {
-  if (Level(*context_, value) == target_level) return;
-  Ct lowered;
-  context_->LevelDown(lowered, value, target_level);
-  value = std::move(lowered);
+  const int current_level = Level(*context_, value);
+  if (current_level < target_level) {
+    throw std::invalid_argument("Cannot raise ciphertext level from " +
+                                std::to_string(current_level) + " to " +
+                                std::to_string(target_level));
+  }
+  while (Level(*context_, value) > target_level) {
+    MultiplyScalarAndRescale(value, 1.0);
+  }
 }
 
 void CkksOps::Accumulate(Ct& accumulator, std::uint8_t& initialized,

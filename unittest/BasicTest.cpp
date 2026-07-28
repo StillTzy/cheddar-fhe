@@ -1,11 +1,25 @@
 #undef ENABLE_EXTENSION
 
 #include <chrono>
+#include <cstdint>
 
 #include "Testbed.h"
+#include "common/PrimeUtils.h"
+#include "extension/EvalPoly.h"
 
 static constexpr int warm_up = 5;
 using word = uint32_t;
+
+TEST(PrimeUtils, FindsPrimitiveRootForLargeNttPrime) {
+  constexpr std::uint64_t prime = 576460752300015617ULL;
+  constexpr int order = 1 << 17;
+  const std::uint64_t root =
+      cheddar::primeutil::FindPrimitiveMthRoot<std::uint64_t>(order, prime);
+
+  EXPECT_EQ(cheddar::primeutil::PowMod<std::uint64_t>(root, order, prime), 1U);
+  EXPECT_NE(
+      cheddar::primeutil::PowMod<std::uint64_t>(root, order / 2, prime), 1U);
+}
 
 TEST_P(Testbed32, EncodeDecode) {
   std::cout << "Encode and Decode functions exist for test purposes and their "
@@ -416,6 +430,35 @@ TEST_P(Testbed32, HConj) {
     DecryptAndDecode(res, ct_res);
     CompareMessages(true_res, res, level == param_->max_level_);
   }
+}
+
+TEST_P(Testbed32, EvalPolyHighConstantBranch) {
+  const int input_level = default_encryption_level_;
+  const double input_scale = DetermineScale(input_level);
+  std::vector<Complex> input;
+  GenerateRandomMessage(input, 128, -0.8, 0.8, false);
+
+  std::vector<Complex> expected(input.size());
+  for (std::size_t i = 0; i < input.size(); ++i) {
+    const double x = input[i].real();
+    const double t4 = 8.0 * x * x * x * x - 8.0 * x * x + 1.0;
+    expected[i] = 0.25 + 0.5 * t4;
+  }
+
+  // Degree four creates a tree whose high branch is a single constant.
+  EvalPoly<word> polynomial({0.25, 0.0, 0.0, 0.0, 0.5}, input_level,
+                            input_scale, input_scale, true);
+  polynomial.Compile(context_);
+
+  Ciphertext<word> encrypted;
+  EncodeAndEncrypt(encrypted, input, input_level);
+  Ciphertext<word> evaluated;
+  polynomial.Evaluate(context_, evaluated, encrypted,
+                      interface_->GetMultiplicationKey());
+
+  std::vector<Complex> actual;
+  DecryptAndDecode(actual, evaluated);
+  CompareMessages(expected, actual, true);
 }
 
 INSTANTIATE_TEST_SUITE_P(

@@ -1,8 +1,86 @@
 #include "Testbed.h"
+#include "extension/LinearTransform.h"
+#include "extension/StripedMatrix.h"
 
 static constexpr int num_slots = 1 << 15;
 
 static constexpr int warm_up = 5;
+
+TEST_P(Testbed64, LinearTransformSingleBeta) {
+  using word = uint64_t;
+  constexpr int input_level = 5;
+  const int num_q = param_->LevelToNP(input_level).GetNumQ();
+  ASSERT_EQ((num_q + GetAlpha() - 1) / GetAlpha(), 1);
+
+  StripedMatrix matrix(num_slots, num_slots);
+  for (int diagonal = 0; diagonal < 4; ++diagonal) {
+    matrix.try_emplace(diagonal, num_slots, Complex{0.25, 0.0});
+  }
+  LinearTransform<word> transform(
+      context_, matrix, input_level,
+      param_->GetRescalePrimeProd(input_level), 2, 2);
+  EvkRequest request;
+  transform.AddRequiredRotations(request);
+  interface_->PrepareRotationKey(request);
+
+  std::vector<Complex> input;
+  GenerateRandomMessage(input, num_slots, -0.5, 0.5, false);
+  std::vector<Complex> expected(num_slots, Complex{0.0, 0.0});
+  for (int slot = 0; slot < num_slots; ++slot) {
+    for (int diagonal = 0; diagonal < 4; ++diagonal) {
+      expected[slot] += 0.25 * input[(slot + diagonal) % num_slots];
+    }
+  }
+
+  Ciphertext<word> encrypted;
+  EncodeAndEncrypt(encrypted, input, input_level);
+  for (int iteration = 0; iteration < 3; ++iteration) {
+    Ciphertext<word> evaluated;
+    transform.Evaluate(context_, evaluated, encrypted,
+                       interface_->GetEvkMap());
+
+    std::vector<Complex> actual;
+    DecryptAndDecode(actual, evaluated);
+    CompareMessages(expected, actual, true);
+  }
+}
+
+TEST_P(Testbed64, LinearTransformWithoutZeroGiantStep) {
+  using word = uint64_t;
+  constexpr int input_level = 5;
+
+  StripedMatrix matrix(num_slots, num_slots);
+  for (int diagonal = 4; diagonal < 8; ++diagonal) {
+    matrix.try_emplace(diagonal, num_slots, Complex{0.25, 0.0});
+  }
+  LinearTransform<word> transform(
+      context_, matrix, input_level,
+      param_->GetRescalePrimeProd(input_level), 2, 4);
+  EvkRequest request;
+  transform.AddRequiredRotations(request);
+  interface_->PrepareRotationKey(request);
+
+  std::vector<Complex> input;
+  GenerateRandomMessage(input, num_slots, -0.5, 0.5, false);
+  std::vector<Complex> expected(num_slots, Complex{0.0, 0.0});
+  for (int slot = 0; slot < num_slots; ++slot) {
+    for (int diagonal = 4; diagonal < 8; ++diagonal) {
+      expected[slot] += 0.25 * input[(slot + diagonal) % num_slots];
+    }
+  }
+
+  Ciphertext<word> encrypted;
+  EncodeAndEncrypt(encrypted, input, input_level);
+  for (int iteration = 0; iteration < 3; ++iteration) {
+    Ciphertext<word> evaluated;
+    transform.Evaluate(context_, evaluated, encrypted,
+                       interface_->GetEvkMap());
+
+    std::vector<Complex> actual;
+    DecryptAndDecode(actual, evaluated);
+    CompareMessages(expected, actual, true);
+  }
+}
 
 TEST_P(Testbed32, Bootstrap) {
   using word = uint32_t;

@@ -139,14 +139,12 @@ word FindGenerator(word q) {
   // find the prime factors of phi
   std::vector<word> prime_factors;
   word temp = phi;
-  word sqrt_phi = static_cast<word>(std::sqrt(phi));
-  for (word i = 2; i <= sqrt_phi; i++) {
+  for (word i = 2; i <= temp / i; i++) {
     if (temp % i == 0) {
       prime_factors.push_back(i);
       while (temp % i == 0) {
         temp /= i;
       }
-      if (temp == 1) break;
     }
   }
   if (temp > 1) {

@@ -2,11 +2,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "UserInterface.h"
 #include "extension/BootContext.h"
+#include "word.h"
 
 namespace cheddar::moe {
 
@@ -17,29 +20,38 @@ struct RoutingConfig {
   std::size_t capacity_factor_numerator = 2;
   std::size_t capacity_factor_denominator = 1;
   std::size_t num_slots = 1U << 15;
-  std::size_t stage1_rows = 8;
-  std::size_t stage2_block_size = 64;
+  std::size_t stage1_rows = 16;
   double norm_range = 0.9;
 
   std::size_t TopT() const;
+  std::size_t PaddedExperts() const;
+  std::size_t NumStage1Blocks() const;
+  std::size_t NumStage1Ciphertexts() const;
+  std::size_t Stage2BlockSize() const;
   std::size_t NumStage2Blocks() const;
+  std::size_t Stage2BlocksPerCiphertext() const;
+  std::size_t NumStage2Ciphertexts() const;
   void Validate() const;
 };
 
 struct RoutingResult {
-  std::vector<Ciphertext<std::uint32_t>> rank_masks;
-  std::vector<Ciphertext<std::uint32_t>> scored_masks;
+  std::vector<Ciphertext<RoutingWord>> rank_masks;
+  std::vector<Ciphertext<RoutingWord>> scored_masks;
 };
+
+using DebugHandler = std::function<void(
+    const std::string&, const Ciphertext<RoutingWord>&)>;
 
 void ValidateRoutingLayout(const RoutingConfig& config);
 
 class RoutingEngine {
  public:
-  using Word = std::uint32_t;
+  using Word = RoutingWord;
   using Ct = Ciphertext<Word>;
 
   RoutingEngine(std::shared_ptr<BootContext<Word>> context,
-                UserInterface<Word>& interface, RoutingConfig config);
+                UserInterface<Word>& interface, RoutingConfig config,
+                DebugHandler debug_handler = {});
   ~RoutingEngine();
 
   RoutingEngine(const RoutingEngine&) = delete;
@@ -47,7 +59,8 @@ class RoutingEngine {
 
   void Prepare();
   void Bootstrap(Ct& value) const;
-  RoutingResult Evaluate(const Ct& stage1_scores);
+  void Bootstrap(std::vector<Ct>& values) const;
+  RoutingResult Evaluate(const std::vector<Ct>& stage1_scores);
 
  private:
   class Impl;

@@ -314,16 +314,22 @@ void HoistHandler<word>::BSFusedKeyMult(
   AssertTrue(num_accum <= (1 << max_log_beta_),
              "num_accum should not be greater than " +
                  std::to_string(1 << max_log_beta_));
-  constexpr_for<1, max_log_beta_ + 1>([&](auto i) {
+  constexpr_for<0, max_log_beta_ + 1>([&](auto i) {
     constexpr int num_accum_padded = 1 << i;
     if (num_accum > num_accum_padded) return;
-    if (num_accum <= (1 << (i - 1))) return;
+    if constexpr (i > 0) {
+      if (num_accum <= (1 << (i - 1))) return;
+    }
     kernel::BSFusedKernel<word, num_accum_padded><<<grid_dim, block_dim>>>(
         dst_b_d_ptrs.data(), dst_a_d_ptrs.data(), modup_d_ptrs.data(),
         key_b_d_ptrs.data(), key_a_d_ptrs.data(), num_accum, num_rotations,
         primes, inv_primes, num_q_primes, key_extra_d.data(),
         input_bx_pseudo_modup.data(), galois_factors.data());
   });
+  // The fused kernel reads device pointer tables owned by local DeviceVectors.
+  // Keep those tables alive until the kernel has consumed them; an RMM pool may
+  // otherwise recycle the allocations before this function returns.
+  cudaStreamSynchronize(cudaStreamLegacy);
 }
 
 template <typename word>
@@ -426,14 +432,18 @@ void HoistHandler<word>::GSFusedPAccum(ConstContextPtr<word> context,
   dim3 block_dim(kernel_block_dim_);
   dim3 grid_dim(num_primes * context->param_.degree_ / kernel_block_dim_);
 
-  constexpr_for<1, max_log_bs_ + 1>([&](auto i) {
+  constexpr_for<0, max_log_bs_ + 1>([&](auto i) {
     constexpr int num_bs_padded = 1 << i;
     if (num_bs > num_bs_padded) return;
-    if (num_bs <= (1 << (i - 1))) return;
+    if constexpr (i > 0) {
+      if (num_bs <= (1 << (i - 1))) return;
+    }
     kernel::GSFusedKernel<word, num_bs_padded><<<grid_dim, block_dim>>>(
         dst_b_d_ptrs.data(), dst_a_d_ptrs.data(), bx_d_ptrs.data(),
         ax_d_ptrs.data(), mx_d_ptrs.data(), num_bs, num_gs, primes, inv_primes);
   });
+  // See BSFusedKeyMult: these pointer tables are local kernel inputs.
+  cudaStreamSynchronize(cudaStreamLegacy);
 }
 
 template <typename word>
@@ -901,7 +911,7 @@ void HoistHandler<word>::EvaluateGiantStepOptimized(
   accum.try_emplace(0, ref_ct_np);
   final_accum = &accum[0];
 
-  if (hoist_pt_map_.begin() != hoist_pt_map_.end()) gs_idx_0_exists = true;
+  gs_idx_0_exists = hoist_pt_map_.find(0) != hoist_pt_map_.end();
   for (const auto &[gs_idx, pt_map] : hoist_pt_map_) {
     accum.try_emplace(gs_idx, ref_ct_np);
   }
