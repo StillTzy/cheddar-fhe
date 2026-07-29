@@ -330,6 +330,47 @@ void Context<word>::Mult(Ct &res, const Ct &a, const Ct &b) const {
 }
 
 template <typename word>
+void Context<word>::TensorAccum(Ct &res, const std::vector<const Ct *> &lhs,
+                                const std::vector<const Ct *> &rhs) const {
+  AssertTrue(!lhs.empty() && lhs.size() == rhs.size() && lhs.size() <= 8,
+             "TensorAccum requires one to eight operand pairs");
+  AssertTrue(lhs.front() != nullptr && rhs.front() != nullptr,
+             "TensorAccum received a null operand");
+  const Ct &first_lhs = *lhs.front();
+  const Ct &first_rhs = *rhs.front();
+  AssertSameNP(first_lhs, first_rhs);
+  AssertFalse(first_lhs.HasRx() || first_rhs.HasRx(),
+              "Relinearization required before TensorAccum");
+  AssertSameScale(first_lhs, first_rhs);
+
+  std::vector<std::vector<DvConstView<word>>> lhs_views;
+  std::vector<std::vector<DvConstView<word>>> rhs_views;
+  lhs_views.reserve(lhs.size());
+  rhs_views.reserve(rhs.size());
+  int num_slots = first_lhs.GetNumSlots();
+  for (std::size_t index = 0; index < lhs.size(); ++index) {
+    AssertTrue(lhs[index] != nullptr && rhs[index] != nullptr,
+               "TensorAccum received a null operand");
+    AssertSameNP(first_lhs, *lhs[index]);
+    AssertSameNP(first_lhs, *rhs[index]);
+    AssertFalse(lhs[index]->HasRx() || rhs[index]->HasRx(),
+                "Relinearization required before TensorAccum");
+    AssertSameScale(*lhs[index], *rhs[index]);
+    num_slots = Max(num_slots, lhs[index]->GetNumSlots());
+    num_slots = Max(num_slots, rhs[index]->GetNumSlots());
+    lhs_views.push_back(lhs[index]->ConstViewVector(0, true));
+    rhs_views.push_back(rhs[index]->ConstViewVector(0, true));
+  }
+
+  res.ModifyNP(first_lhs.GetNP());
+  res.PrepareRx();
+  res.SetNumSlots(num_slots);
+  res.SetScale(first_lhs.GetScale() * first_rhs.GetScale());
+  auto result_views = res.ViewVector();
+  elem_handler_.TensorAccum(result_views, res.GetNP(), lhs_views, rhs_views);
+}
+
+template <typename word>
 void Context<word>::Mult(Ct &res, const Ct &a, const Pt &b) const {
   AssertSameNP(a, b);
   MatchResultWith(res, a);

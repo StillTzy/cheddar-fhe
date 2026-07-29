@@ -545,6 +545,75 @@ __global__ void Tensor(OutputPtrList<word, 3> dst, const word *primes,
   dst.ptrs_[2][i] = a1_times_a2;
 }
 
+template <typename word>
+struct TensorInputPair {
+  InputPtrList<word, 2> lhs_;
+  InputPtrList<word, 2> rhs_;
+};
+
+// dst = sum_i Tensor(lhs_i, rhs_i)
+template <typename word, typename... InputPairs>
+__global__ void TensorAccum(OutputPtrList<word, 3> dst, const word *primes,
+                            const make_signed_t<word> *inv_primes,
+                            int num_q_primes, const InputPairs... sources) {
+  static_assert(sizeof...(InputPairs) > 0,
+                "TensorAccum must have at least one source pair");
+  static_assert((std::is_same_v<InputPairs, TensorInputPair<word>> && ...),
+                "TensorAccum requires TensorInputPair sources");
+
+  using signed_word = make_signed_t<word>;
+  int log_degree = cm_log_degree();
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  int prime_index = (i >> log_degree);
+  const word prime = basic::StreamingLoadConst(primes + prime_index);
+  const signed_word inv_prime =
+      basic::StreamingLoadConst(inv_primes + prime_index);
+  const bool aux_part = prime_index >= num_q_primes;
+  word result[3] = {0, 0, 0};
+
+  (
+      [&] {
+        int lhs_index = i;
+        int rhs_index = i;
+        if (aux_part) {
+          lhs_index += sources.lhs_.extra_;
+          rhs_index += sources.rhs_.extra_;
+        }
+
+        const signed_word b1 =
+            basic::StreamingLoad(sources.lhs_.ptrs_[0] + lhs_index);
+        const signed_word a1 =
+            basic::StreamingLoad(sources.lhs_.ptrs_[1] + lhs_index);
+        const signed_word b2 =
+            basic::StreamingLoad(sources.rhs_.ptrs_[0] + rhs_index);
+        const signed_word a2 =
+            basic::StreamingLoad(sources.rhs_.ptrs_[1] + rhs_index);
+
+        const signed_word b1_plus_a1 = (b1 - prime) + a1;
+        const signed_word b2_plus_a2 = (b2 - prime) + a2;
+        const auto sum_product =
+            basic::detail::__mult_wide<signed_word>(b1_plus_a1, b2_plus_a2);
+        word ax_product =
+            basic::ReduceMontgomery(sum_product, prime, inv_prime);
+        const word bx_product =
+            basic::MultMontgomery<word>(b1, b2, prime, inv_prime);
+        const word rx_product =
+            basic::MultMontgomery<word>(a1, a2, prime, inv_prime);
+        ax_product = basic::Sub(ax_product, bx_product, prime);
+        ax_product = basic::Sub(ax_product, rx_product, prime);
+
+        result[0] = basic::Add(result[0], bx_product, prime);
+        result[1] = basic::Add(result[1], ax_product, prime);
+        result[2] = basic::Add(result[2], rx_product, prime);
+      }(),
+      ...);
+
+#pragma unroll
+  for (int component = 0; component < 3; ++component) {
+    dst.ptrs_[component][i] = result[component];
+  }
+}
+
 // dst = src_1 - src_2;
 template <typename word /*, int num_poly = 2*/>
 __global__ void TensorSquare(OutputPtrList<word, 3> dst, const word *primes,
@@ -949,6 +1018,84 @@ void ElementWiseHandler<word>::Tensor(
     kernel::Tensor<word><<<grid_dim, kernel_block_dim_>>>(
         dst_ptr_list, primes, inv_primes, num_q_primes, src1_ptr_list,
         src2_ptr_list);
+  }
+}
+
+template <typename word>
+void ElementWiseHandler<word>::TensorAccum(
+    std::vector<DvView<word>> &dst, const NPInfo &np,
+    const std::vector<std::vector<DvConstView<word>>> &src1,
+    const std::vector<std::vector<DvConstView<word>>> &src2) const {
+  const int num_accum = static_cast<int>(src1.size());
+  AssertTrue(dst.size() == 3 && src1.size() == src2.size() && num_accum > 0 &&
+                 num_accum <= max_num_accum_,
+             "TensorAccum: Invalid number of tensor products");
+  AssertNPMatch(dst, np);
+
+  const word *primes = param_.GetPrimesPtr(np);
+  const make_signed_t<word> *inv_primes = param_.GetInvPrimesPtr(np);
+  const int num_q_primes = np.GetNumQ();
+  const int q_size = num_q_primes * param_.degree_;
+  const int grid_dim = np.GetNumTotal() * param_.degree_ / kernel_block_dim_;
+  OutputPtrList<word, 3> dst_ptr_list(dst);
+
+  std::vector<kernel::TensorInputPair<word>> sources;
+  sources.reserve(num_accum);
+  for (int index = 0; index < num_accum; ++index) {
+    AssertTrue(src1[index].size() == 2 && src2[index].size() == 2,
+               "TensorAccum: Invalid source ciphertext");
+    kernel::TensorInputPair<word> source;
+    source.lhs_ = InputPtrList<word, 2>(src1[index]);
+    source.rhs_ = InputPtrList<word, 2>(src2[index]);
+    source.lhs_.extra_ = src1[index].at(0).QSize() - q_size;
+    source.rhs_.extra_ = src2[index].at(0).QSize() - q_size;
+    sources.push_back(source);
+  }
+
+  switch (num_accum) {
+    case 1:
+      kernel::TensorAccum<word><<<grid_dim, kernel_block_dim_>>>(
+          dst_ptr_list, primes, inv_primes, num_q_primes, sources[0]);
+      break;
+    case 2:
+      kernel::TensorAccum<word><<<grid_dim, kernel_block_dim_>>>(
+          dst_ptr_list, primes, inv_primes, num_q_primes, sources[0],
+          sources[1]);
+      break;
+    case 3:
+      kernel::TensorAccum<word><<<grid_dim, kernel_block_dim_>>>(
+          dst_ptr_list, primes, inv_primes, num_q_primes, sources[0],
+          sources[1], sources[2]);
+      break;
+    case 4:
+      kernel::TensorAccum<word><<<grid_dim, kernel_block_dim_>>>(
+          dst_ptr_list, primes, inv_primes, num_q_primes, sources[0],
+          sources[1], sources[2], sources[3]);
+      break;
+    case 5:
+      kernel::TensorAccum<word><<<grid_dim, kernel_block_dim_>>>(
+          dst_ptr_list, primes, inv_primes, num_q_primes, sources[0],
+          sources[1], sources[2], sources[3], sources[4]);
+      break;
+    case 6:
+      kernel::TensorAccum<word><<<grid_dim, kernel_block_dim_>>>(
+          dst_ptr_list, primes, inv_primes, num_q_primes, sources[0],
+          sources[1], sources[2], sources[3], sources[4], sources[5]);
+      break;
+    case 7:
+      kernel::TensorAccum<word><<<grid_dim, kernel_block_dim_>>>(
+          dst_ptr_list, primes, inv_primes, num_q_primes, sources[0],
+          sources[1], sources[2], sources[3], sources[4], sources[5],
+          sources[6]);
+      break;
+    case 8:
+      kernel::TensorAccum<word><<<grid_dim, kernel_block_dim_>>>(
+          dst_ptr_list, primes, inv_primes, num_q_primes, sources[0],
+          sources[1], sources[2], sources[3], sources[4], sources[5],
+          sources[6], sources[7]);
+      break;
+    default:
+      Fail("TensorAccum: Invalid number of tensor products");
   }
 }
 

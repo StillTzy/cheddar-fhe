@@ -81,8 +81,10 @@ if(ENABLE_EXTENSION)
     src/extension/EvalPoly.cpp
     src/extension/EvalSpecialFFT.cpp
     src/extension/Hoist.cu
+    src/extension/JiangColumnPacking.cpp
     src/extension/LinearTransform.cpp
     src/extension/StripedMatrix.cpp
+    src/extension/UnscaledLinearTransform.cpp
   )
 endif()
 

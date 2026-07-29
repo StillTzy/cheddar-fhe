@@ -89,6 +89,12 @@ class ElementWiseHandler {
               const std::vector<DvConstView<word>> &src1,
               const std::vector<DvConstView<word>> &src2) const;
 
+  // Sum up to max_num_accum_ ciphertext tensor products in one kernel.
+  void TensorAccum(
+      std::vector<DvView<word>> &dst, const NPInfo &np,
+      const std::vector<std::vector<DvConstView<word>>> &src1,
+      const std::vector<std::vector<DvConstView<word>>> &src2) const;
+
   void Permute(std::vector<DvView<word>> &dst, const NPInfo &np,
                int permute_amount,
                const std::vector<DvConstView<word>> &src1) const;

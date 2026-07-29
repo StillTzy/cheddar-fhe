@@ -37,6 +37,7 @@ class HoistHandler {
 
   int pt_level_;
   double pt_scale_;
+  bool rescale_;
 
   std::set<int> bs_indices_;
   std::vector<int> gs_indices_;
@@ -85,7 +86,8 @@ class HoistHandler {
 
  public:
   HoistHandler(ConstContextPtr<word> context, const PlainHoistMap &hoist_map,
-               int pt_level, double pt_scale, bool suppress_bs_swap = false);
+               int pt_level, double pt_scale, bool suppress_bs_swap = false,
+               bool rescale = true);
 
   HoistHandler(const HoistHandler &) = delete;
   HoistHandler &operator=(const HoistHandler &) = delete;

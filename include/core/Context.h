@@ -195,6 +195,17 @@ class Context {
   void Mult(Ct &res, const Ct &a, const Ct &b) const;
 
   /**
+   * @brief Sum up to eight raw ciphertext tensor products. Relinearization and
+   * rescaling are not performed.
+   *
+   * @param res result ciphertext with three polynomials
+   * @param lhs left operands
+   * @param rhs right operands
+   */
+  void TensorAccum(Ct &res, const std::vector<const Ct *> &lhs,
+                   const std::vector<const Ct *> &rhs) const;
+
+  /**
    * @brief Multiply a ciphertext with a plaintext. res = a * b. Rescaling will
    * not be performed.
    *

@@ -1,0 +1,581 @@
+#include "dispatch_ccmm.h"
+
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+#include "extension/UnscaledLinearTransform.h"
+#include "extension/jiang/JiangColumnPacking.h"
+#include "utils.h"
+
+namespace cheddar::moe {
+namespace {
+
+int NormalizeRotation(std::size_t slots, long long rotation) {
+  const long long modulus = static_cast<long long>(slots);
+  rotation %= modulus;
+  if (rotation < 0) rotation += modulus;
+  return static_cast<int>(rotation);
+}
+
+class MatrixMapBuilder {
+ public:
+  explicit MatrixMapBuilder(std::size_t slots)
+      : slots_(slots),
+        matrix_(static_cast<int>(slots), static_cast<int>(slots)) {}
+
+  void Add(std::size_t target, std::size_t source) {
+    if (target >= slots_ || source >= slots_) {
+      throw std::out_of_range("CCMM adapter slot map out of range");
+    }
+    const int diagonal = static_cast<int>((source + slots_ - target) % slots_);
+    auto [it, inserted] = matrix_.try_emplace(diagonal);
+    if (inserted) it->second.assign(slots_, Complex{0.0, 0.0});
+    it->second[target] += 1.0;
+  }
+
+  StripedMatrix Finish() { return std::move(matrix_); }
+
+ private:
+  std::size_t slots_;
+  StripedMatrix matrix_;
+};
+
+std::size_t Lane(const DispatchConfig& config, std::size_t dim_block,
+                 std::size_t c_block) {
+  return dim_block * config.num_c_blocks + c_block;
+}
+
+StripedMatrix BuildTokenToLaneRow(const DispatchConfig& config) {
+  MatrixMapBuilder builder(config.num_slots);
+  const std::size_t n = config.block_size;
+  const std::size_t period = n * n;
+  const std::size_t dim_blocks = config.dims_per_ct / n;
+  for (std::size_t dim_block = 0; dim_block < dim_blocks; ++dim_block) {
+    for (std::size_t c_block = 0; c_block < config.num_c_blocks; ++c_block) {
+      const std::size_t base = Lane(config, dim_block, c_block) * period;
+      for (std::size_t row = 0; row < n; ++row) {
+        for (std::size_t column = 0; column < n; ++column) {
+          const std::size_t source =
+              (dim_block * n + row) * config.sequence_length + c_block * n +
+              column;
+          const std::size_t target = base + row * n + column;
+          builder.Add(target, source);
+        }
+      }
+    }
+  }
+  return builder.Finish();
+}
+
+StripedMatrix BuildLaneRowToSigma(const DispatchConfig& config) {
+  MatrixMapBuilder builder(config.num_slots);
+  const std::size_t n = config.block_size;
+  const std::size_t period = n * n;
+  const std::size_t lanes = config.num_slots / period;
+  for (std::size_t lane = 0; lane < lanes; ++lane) {
+    const std::size_t base = lane * period;
+    for (std::size_t row = 0; row < n; ++row) {
+      for (std::size_t column = 0; column < n; ++column) {
+        builder.Add(base + jiang::ColumnPackedSlot(row, column, n),
+                    base + row * n + (row + column) % n);
+      }
+    }
+  }
+  return builder.Finish();
+}
+
+StripedMatrix BuildMaskToLaneRow(const DispatchConfig& config,
+                                 std::size_t mask_ct) {
+  MatrixMapBuilder builder(config.num_slots);
+  const std::size_t n = config.block_size;
+  const std::size_t period = n * n;
+  for (std::size_t local = 0; local < config.MaskLogicalBlockCount(mask_ct);
+       ++local) {
+    const std::size_t c_block = mask_ct * config.mask_blocks_per_ct + local;
+    const std::size_t source_base = local * config.CubeSlots();
+    for (std::size_t dim_block = 0; dim_block < config.dims_per_ct / n;
+         ++dim_block) {
+      const std::size_t target_base = Lane(config, dim_block, c_block) * period;
+      for (std::size_t rank = 0; rank < n; ++rank) {
+        for (std::size_t token = 0; token < n; ++token) {
+          builder.Add(target_base + rank * n + token,
+                      source_base + rank * n + token);
+        }
+      }
+    }
+  }
+  return builder.Finish();
+}
+
+StripedMatrix BuildLaneRowToTau(const DispatchConfig& config) {
+  MatrixMapBuilder builder(config.num_slots);
+  const std::size_t n = config.block_size;
+  const std::size_t period = n * n;
+  const std::size_t lanes = config.num_slots / period;
+  for (std::size_t lane = 0; lane < lanes; ++lane) {
+    const std::size_t base = lane * period;
+    for (std::size_t row = 0; row < n; ++row) {
+      for (std::size_t column = 0; column < n; ++column) {
+        const std::size_t token = (row + column) % n;
+        builder.Add(base + jiang::ColumnPackedSlot(row, column, n),
+                    base + column * n + token);
+      }
+    }
+  }
+  return builder.Finish();
+}
+
+StripedMatrix BuildColpackToLaneRow(const DispatchConfig& config) {
+  MatrixMapBuilder builder(config.num_slots);
+  const std::size_t n = config.block_size;
+  const std::size_t period = n * n;
+  const std::size_t lanes = config.num_slots / period;
+  for (std::size_t lane = 0; lane < lanes; ++lane) {
+    const std::size_t base = lane * period;
+    for (std::size_t dim = 0; dim < n; ++dim) {
+      for (std::size_t rank = 0; rank < n; ++rank) {
+        builder.Add(base + dim * n + rank,
+                    base + jiang::ColumnPackedSlot(dim, rank, n));
+      }
+    }
+  }
+  return builder.Finish();
+}
+
+StripedMatrix BuildLaneRowToDense(const DispatchConfig& config) {
+  MatrixMapBuilder builder(config.num_slots);
+  const std::size_t n = config.block_size;
+  const std::size_t period = n * n;
+  for (std::size_t dim_block = 0; dim_block < config.dims_per_ct / n;
+       ++dim_block) {
+    const std::size_t source_base = Lane(config, dim_block, 0) * period;
+    for (std::size_t dim = 0; dim < n; ++dim) {
+      for (std::size_t rank = 0; rank < n; ++rank) {
+        const std::size_t target = (dim_block * n + dim) * config.top_t + rank;
+        builder.Add(target, source_base + dim * n + rank);
+      }
+    }
+  }
+  return builder.Finish();
+}
+
+StripedMatrix BuildColpackToPackedLaneRow(const DispatchConfig& config,
+                                          std::size_t pack_lane) {
+  if (pack_lane >= config.token_cts_per_expert_ct) {
+    throw std::out_of_range("CCMM output pack lane out of range");
+  }
+  MatrixMapBuilder builder(config.num_slots);
+  const std::size_t n = config.block_size;
+  const std::size_t period = n * n;
+  const std::size_t dim_blocks = config.dims_per_ct / n;
+  for (std::size_t dim_block = 0; dim_block < dim_blocks; ++dim_block) {
+    const std::size_t source_base = Lane(config, dim_block, 0) * period;
+    const std::size_t target_base = Lane(config, dim_block, pack_lane) * period;
+    for (std::size_t dim = 0; dim < n; ++dim) {
+      for (std::size_t rank = 0; rank < n; ++rank) {
+        builder.Add(target_base + dim * n + rank,
+                    source_base + jiang::ColumnPackedSlot(dim, rank, n));
+      }
+    }
+  }
+  return builder.Finish();
+}
+
+StripedMatrix BuildPackedLaneRowToDense(const DispatchConfig& config) {
+  MatrixMapBuilder builder(config.num_slots);
+  const std::size_t n = config.block_size;
+  const std::size_t period = n * n;
+  const std::size_t dim_blocks = config.dims_per_ct / n;
+  for (std::size_t pack_lane = 0; pack_lane < config.token_cts_per_expert_ct;
+       ++pack_lane) {
+    for (std::size_t dim_block = 0; dim_block < dim_blocks; ++dim_block) {
+      const std::size_t source_base =
+          Lane(config, dim_block, pack_lane) * period;
+      for (std::size_t dim = 0; dim < n; ++dim) {
+        for (std::size_t rank = 0; rank < n; ++rank) {
+          const std::size_t output_dim =
+              pack_lane * config.dims_per_ct + dim_block * n + dim;
+          builder.Add(output_dim * config.top_t + rank,
+                      source_base + dim * n + rank);
+        }
+      }
+    }
+  }
+  return builder.Finish();
+}
+
+void ValidateMasks(const BootContext<RoutingWord>& context,
+                   const DispatchConfig& config,
+                   const std::vector<Ciphertext<RoutingWord>>& masks,
+                   int expected_level = -1) {
+  if (masks.size() != config.num_mask_cts * config.num_r_blocks ||
+      masks.empty()) {
+    throw std::invalid_argument(
+        "CCMMDispatch requires packed RoutingResult::rank_masks");
+  }
+  const int level = context.param_.NPToLevel(masks.front().GetNP());
+  if (level != 4 || (expected_level >= 0 && level != expected_level)) {
+    throw std::invalid_argument(
+        "CCMMDispatch requires the real routing boundary at level 4, got " +
+        std::to_string(level));
+  }
+  for (const auto& mask : masks) {
+    if (context.param_.NPToLevel(mask.GetNP()) != level) {
+      throw std::invalid_argument(
+          "CCMMDispatch rank masks have inconsistent levels");
+    }
+    context.AssertSameScale(mask, masks.front());
+  }
+}
+
+}  // namespace
+
+class CCMMDispatch::Impl {
+ public:
+  using Transform = UnscaledLinearTransform<Word>;
+  using JiangOperands = jiang::JiangColumnPackingEngine<Word>::OperandSet;
+
+  Impl(std::shared_ptr<BootContext<Word>> context,
+       UserInterface<Word>& interface, DispatchConfig config,
+       DispatchDebugHandler debug_handler)
+      : context(std::move(context)),
+        interface(interface),
+        config(std::move(config)),
+        debug_handler(std::move(debug_handler)) {
+    this->config.Validate();
+    if (this->config.top_t != this->config.block_size) {
+      throw std::invalid_argument(
+          "CCMMDispatch currently requires TopT equal to the Jiang period "
+          "dimension");
+    }
+  }
+
+  void Prepare(const std::vector<Ct>& rank_masks) {
+    ValidateMasks(*context, config, rank_masks);
+    mask_level = utils::Level(*context, rank_masks.front());
+    const double input_rescale_prime =
+        context->param_.GetRescalePrimeProd(mask_level);
+    const double token_stage_scale = std::sqrt(input_rescale_prime);
+    token_stage0 = std::make_unique<Transform>(
+        context, BuildTokenToLaneRow(config), mask_level, token_stage_scale);
+    token_stage1 = std::make_unique<Transform>(
+        context, BuildLaneRowToSigma(config), mask_level, token_stage_scale);
+    const double mask_stage_scale = std::sqrt(input_rescale_prime);
+    mask_stage0.clear();
+    for (std::size_t mask_ct = 0; mask_ct < config.num_mask_cts; ++mask_ct) {
+      mask_stage0.push_back(std::make_unique<Transform>(
+          context, BuildMaskToLaneRow(config, mask_ct), mask_level,
+          mask_stage_scale));
+    }
+    mask_stage1 = std::make_unique<Transform>(
+        context, BuildLaneRowToTau(config), mask_level, mask_stage_scale);
+
+    core = std::make_unique<jiang::JiangColumnPackingEngine<Word>>(
+        context, config.block_size, config.num_slots, mask_level - 1);
+
+    const int core_output_level = mask_level - 3;
+    const double output_stage_scale =
+        std::sqrt(context->param_.GetRescalePrimeProd(core_output_level));
+    grouped_output = config.token_cts_per_expert_ct >= 4;
+    output_stage0.clear();
+    if (grouped_output) {
+      for (std::size_t pack_lane = 0;
+           pack_lane < config.token_cts_per_expert_ct; ++pack_lane) {
+        output_stage0.push_back(std::make_unique<Transform>(
+            context, BuildColpackToPackedLaneRow(config, pack_lane),
+            core_output_level, output_stage_scale));
+      }
+      output_stage1 = std::make_unique<Transform>(
+          context, BuildPackedLaneRowToDense(config), core_output_level,
+          output_stage_scale);
+    } else {
+      output_stage0.push_back(
+          std::make_unique<Transform>(context, BuildColpackToLaneRow(config),
+                                      core_output_level, output_stage_scale));
+      output_stage1 =
+          std::make_unique<Transform>(context, BuildLaneRowToDense(config),
+                                      core_output_level, output_stage_scale);
+    }
+
+    EvkRequest request;
+    token_stage0->AddRequiredRotations(request);
+    token_stage1->AddRequiredRotations(request);
+    for (const auto& transform : mask_stage0) {
+      transform->AddRequiredRotations(request);
+    }
+    mask_stage1->AddRequiredRotations(request);
+    core->AddRequiredRotations(request);
+    for (const auto& transform : output_stage0) {
+      transform->AddRequiredRotations(request);
+    }
+    output_stage1->AddRequiredRotations(request);
+    const std::size_t period = config.block_size * config.block_size;
+    for (std::size_t expert = 1; expert < config.num_experts; ++expert) {
+      request.AddRequest(static_cast<int>(expert * period), mask_level);
+    }
+    for (std::size_t c_block = 1; c_block < config.num_c_blocks; ++c_block) {
+      request.AddRequest(static_cast<int>(c_block * period), core_output_level);
+    }
+    if (!grouped_output) {
+      for (std::size_t lane = 1; lane < config.token_cts_per_expert_ct;
+           ++lane) {
+        request.AddRequest(
+            NormalizeRotation(config.num_slots,
+                              -static_cast<long long>(
+                                  lane * config.dims_per_ct * config.top_t)),
+            core_output_level - 1);
+      }
+    }
+    std::vector<std::size_t> level_counts(
+        static_cast<std::size_t>(mask_level + 1), 0);
+    for (const auto& [rotation, level] : request) {
+      (void)rotation;
+      ++level_counts.at(static_cast<std::size_t>(level));
+    }
+    std::cout << "[CCMM KeyRequest] unique_rotations=" << request.size();
+    for (int level = mask_level; level >= 0; --level) {
+      const std::size_t count =
+          level_counts.at(static_cast<std::size_t>(level));
+      if (count != 0) std::cout << " L" << level << '=' << count;
+    }
+    std::cout << std::endl;
+    interface.PrepareRotationKey(request);
+    prepared = true;
+  }
+
+  Ct RotateOrCopy(const Ct& input, int rotation) const {
+    Ct result;
+    if (rotation == 0) {
+      context->Copy(result, input);
+    } else {
+      context->HRot(result, input, interface.GetRotationKey(rotation),
+                    rotation);
+    }
+    return result;
+  }
+
+  Ct FusedAdapter(const Transform& stage0, const Transform& stage1,
+                  const Ct& input) const {
+    Ct intermediate;
+    stage0.Evaluate(context, intermediate, input, interface.GetEvkMap());
+    Ct unscaled;
+    stage1.Evaluate(context, unscaled, intermediate, interface.GetEvkMap());
+    Ct result;
+    context->Rescale(result, unscaled);
+    result.SetScale(input.GetScale());
+    return result;
+  }
+
+  std::vector<Ct> Evaluate(const std::vector<Ct>& rank_masks,
+                           const std::vector<Ct>& token_cts) const {
+    if (!prepared) throw std::logic_error("CCMMDispatch is not prepared");
+    ValidateMasks(*context, config, rank_masks, mask_level);
+    if (token_cts.size() != config.num_token_cts) {
+      throw std::invalid_argument(
+          "CCMMDispatch token ciphertext count mismatch");
+    }
+    for (const auto& token : token_cts) {
+      if (utils::Level(*context, token) != mask_level) {
+        throw std::invalid_argument(
+            "CCMMDispatch token inputs must be LevelDown to rank-mask level");
+      }
+    }
+
+    std::vector<JiangOperands> token_lhs_operands;
+    token_lhs_operands.reserve(token_cts.size());
+    for (std::size_t token_ct = 0; token_ct < token_cts.size(); ++token_ct) {
+      try {
+        Ct prepared =
+            FusedAdapter(*token_stage0, *token_stage1, token_cts[token_ct]);
+        if (debug_handler && token_ct == 0) {
+          debug_handler("DispatchCCMM:prepared_sigma_token_ct0", prepared);
+        }
+        token_lhs_operands.push_back(
+            core->ComputeLhsOperands(context, prepared, interface.GetEvkMap()));
+      } catch (const std::exception& error) {
+        throw std::runtime_error("CCMM token adapter failed for ciphertext " +
+                                 std::to_string(token_ct) + ": " +
+                                 error.what());
+      }
+    }
+    std::vector<Ct> outputs(config.num_experts * config.num_expert_cts);
+    std::vector<std::uint8_t> output_initialized(outputs.size(), 0);
+    const std::size_t period = config.block_size * config.block_size;
+    for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+      Ct prepared_mask;
+      std::uint8_t mask_initialized = 0;
+      for (std::size_t mask_ct = 0; mask_ct < config.num_mask_cts; ++mask_ct) {
+        const auto& input = rank_masks[mask_ct * config.num_r_blocks];
+        Ct aligned = RotateOrCopy(input, static_cast<int>(expert * period));
+        Ct part;
+        try {
+          part = FusedAdapter(*mask_stage0[mask_ct], *mask_stage1, aligned);
+        } catch (const std::exception& error) {
+          throw std::runtime_error(
+              "CCMM mask adapter failed for expert " + std::to_string(expert) +
+              ", mask ciphertext " + std::to_string(mask_ct) + ": " +
+              error.what());
+        }
+        utils::CkksOps(context, interface)
+            .Accumulate(prepared_mask, mask_initialized, std::move(part));
+      }
+      if (debug_handler && expert == 0) {
+        debug_handler("DispatchCCMM:prepared_tau_mask_e0", prepared_mask);
+      }
+
+      JiangOperands mask_rhs_operands;
+      try {
+        mask_rhs_operands = core->ComputeRhsOperands(context, prepared_mask,
+                                                     interface.GetEvkMap());
+      } catch (const std::exception& error) {
+        throw std::runtime_error(
+            "CCMM mask operand preparation failed for expert " +
+            std::to_string(expert) + ": " + error.what());
+      }
+
+      std::vector<Ct> packed_intermediates(config.num_expert_cts);
+      std::vector<std::uint8_t> packed_initialized(config.num_expert_cts, 0);
+      for (std::size_t token_ct = 0; token_ct < config.num_token_cts;
+           ++token_ct) {
+        Ct product;
+        try {
+          core->EvaluatePrepared(context, product, token_lhs_operands[token_ct],
+                                 mask_rhs_operands, interface.GetEvkMap());
+        } catch (const std::exception& error) {
+          throw std::runtime_error(
+              "CCMM Jiang core failed for expert " + std::to_string(expert) +
+              ", token ciphertext " + std::to_string(token_ct) + ": " +
+              error.what());
+        }
+        if (debug_handler && expert == 0 && token_ct == 0) {
+          debug_handler("DispatchCCMM:jiang_product_e0_ct0", product);
+        }
+
+        Ct reduced;
+        context->Copy(reduced, product);
+        for (std::size_t c_block = 1; c_block < config.num_c_blocks;
+             ++c_block) {
+          Ct rotated =
+              RotateOrCopy(product, static_cast<int>(c_block * period));
+          Ct sum;
+          context->Add(sum, reduced, rotated);
+          reduced = std::move(sum);
+        }
+        const std::size_t pack_lane = token_ct % config.token_cts_per_expert_ct;
+        const std::size_t expert_ct = token_ct / config.token_cts_per_expert_ct;
+        const std::size_t output = expert * config.num_expert_cts + expert_ct;
+        if (!grouped_output) {
+          Ct dense;
+          try {
+            dense =
+                FusedAdapter(*output_stage0.front(), *output_stage1, reduced);
+          } catch (const std::exception& error) {
+            throw std::runtime_error(
+                "CCMM output adapter failed for expert " +
+                std::to_string(expert) + ", token ciphertext " +
+                std::to_string(token_ct) + ": " + error.what());
+          }
+          if (pack_lane != 0) {
+            dense = RotateOrCopy(
+                dense, NormalizeRotation(
+                           config.num_slots,
+                           -static_cast<long long>(
+                               pack_lane * config.dims_per_ct * config.top_t)));
+          }
+          utils::CkksOps(context, interface)
+              .Accumulate(outputs[output], output_initialized[output],
+                          std::move(dense));
+          continue;
+        }
+
+        Ct output_part;
+        try {
+          output_stage0[pack_lane]->Evaluate(context, output_part, reduced,
+                                             interface.GetEvkMap());
+        } catch (const std::exception& error) {
+          throw std::runtime_error(
+              "CCMM output stage0 failed for expert " + std::to_string(expert) +
+              ", token ciphertext " + std::to_string(token_ct) + ": " +
+              error.what());
+        }
+        utils::CkksOps(context, interface)
+            .Accumulate(packed_intermediates[expert_ct],
+                        packed_initialized[expert_ct], std::move(output_part));
+      }
+
+      if (!grouped_output) continue;
+      for (std::size_t expert_ct = 0; expert_ct < config.num_expert_cts;
+           ++expert_ct) {
+        if (!packed_initialized[expert_ct]) {
+          throw std::logic_error("CCMM output group was not initialized");
+        }
+        Ct unscaled;
+        try {
+          output_stage1->Evaluate(context, unscaled,
+                                  packed_intermediates[expert_ct],
+                                  interface.GetEvkMap());
+        } catch (const std::exception& error) {
+          throw std::runtime_error(
+              "CCMM packed output stage1 failed for expert " +
+              std::to_string(expert) + ", expert ciphertext " +
+              std::to_string(expert_ct) + ": " + error.what());
+        }
+        Ct dense;
+        context->Rescale(dense, unscaled);
+        dense.SetScale(packed_intermediates[expert_ct].GetScale() /
+                       output_stage0.front()->GetPlaintextScale());
+        const std::size_t output = expert * config.num_expert_cts + expert_ct;
+        outputs[output] = std::move(dense);
+      }
+    }
+    if (debug_handler && !outputs.empty()) {
+      debug_handler("DispatchCCMM:dense_output_e0_ct0", outputs.front());
+    }
+    return outputs;
+  }
+
+  std::shared_ptr<BootContext<Word>> context;
+  UserInterface<Word>& interface;
+  DispatchConfig config;
+  DispatchDebugHandler debug_handler;
+  std::unique_ptr<Transform> token_stage0;
+  std::unique_ptr<Transform> token_stage1;
+  std::vector<std::unique_ptr<Transform>> mask_stage0;
+  std::unique_ptr<Transform> mask_stage1;
+  std::unique_ptr<jiang::JiangColumnPackingEngine<Word>> core;
+  std::vector<std::unique_ptr<Transform>> output_stage0;
+  std::unique_ptr<Transform> output_stage1;
+  int mask_level = -1;
+  bool grouped_output = false;
+  bool prepared = false;
+};
+
+CCMMDispatch::CCMMDispatch(std::shared_ptr<BootContext<Word>> context,
+                           UserInterface<Word>& interface,
+                           DispatchConfig config,
+                           DispatchDebugHandler debug_handler)
+    : impl_(std::make_unique<Impl>(std::move(context), interface,
+                                   std::move(config),
+                                   std::move(debug_handler))) {}
+
+CCMMDispatch::~CCMMDispatch() = default;
+
+void CCMMDispatch::Prepare(const std::vector<Ct>& rank_masks) {
+  impl_->Prepare(rank_masks);
+}
+
+std::vector<CCMMDispatch::Ct> CCMMDispatch::Evaluate(
+    const std::vector<Ct>& rank_masks,
+    const std::vector<Ct>& interleaved_token_cts) const {
+  return impl_->Evaluate(rank_masks, interleaved_token_cts);
+}
+
+int CCMMDispatch::InputMaskLevel() const { return impl_->mask_level; }
+int CCMMDispatch::PreparedOperandLevel() const { return impl_->mask_level - 1; }
+int CCMMDispatch::CoreOutputLevel() const { return impl_->mask_level - 3; }
+int CCMMDispatch::OutputLevel() const { return impl_->mask_level - 4; }
+
+}  // namespace cheddar::moe

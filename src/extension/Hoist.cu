@@ -147,8 +147,9 @@ void HoistHandler<word>::CompilePlaintexts(ConstContextPtr<word> context,
 template <typename word>
 HoistHandler<word>::HoistHandler(ConstContextPtr<word> context,
                                  const PlainHoistMap &hoist_map, int pt_level,
-                                 double pt_scale, bool suppress_bs_swap)
-    : pt_level_(pt_level), pt_scale_(pt_scale) {
+                                 double pt_scale, bool suppress_bs_swap,
+                                 bool rescale)
+    : pt_level_(pt_level), pt_scale_(pt_scale), rescale_(rescale) {
   AssertTrue(hoist_map.size() > 0, "Hoist: hoist_map should not be empty");
   if (kOptimizeAutomorphism && hoist_map.size() == 1 &&
       hoist_map.begin()->first == 0 && !suppress_bs_swap) {
@@ -499,10 +500,10 @@ void HoistHandler<word>::EvaluateFinalModDown(ConstContextPtr<word> context,
                                               Ct &res, Ct &final_accum,
                                               int input_num_slots,
                                               double input_scale) const {
-  NPInfo next_np = context->param_.LevelToNP(pt_level_ - 1);
   auto &mod_switcher = context->mod_switch_handlers_.at(pt_level_);
-
-  NPInfo np(next_np.num_main_, next_np.num_ter_, 0);
+  const NPInfo target_np =
+      context->param_.LevelToNP(rescale_ ? pt_level_ - 1 : pt_level_);
+  NPInfo np(target_np.num_main_, target_np.num_ter_, 0);
 
   // this may not be handled properly by intermediate operations
   res.ModifyNP(np);
@@ -517,11 +518,16 @@ void HoistHandler<word>::EvaluateFinalModDown(ConstContextPtr<word> context,
 
   DvView<word> res_bx = res.BxView();
   DvView<word> res_ax = res.AxView();
-  mod_switcher.ModDownAndRescale(res_bx, final_accum.BxConstView());
-  mod_switcher.ModDownAndRescale(res_ax, final_accum.AxConstView());
-
-  res.SetScale(pt_scale_ * input_scale /
-               context->param_.GetRescalePrimeProd(pt_level_));
+  if (rescale_) {
+    mod_switcher.ModDownAndRescale(res_bx, final_accum.BxConstView());
+    mod_switcher.ModDownAndRescale(res_ax, final_accum.AxConstView());
+    res.SetScale(pt_scale_ * input_scale /
+                 context->param_.GetRescalePrimeProd(pt_level_));
+  } else {
+    mod_switcher.ModDown(res_bx, final_accum.BxConstView());
+    mod_switcher.ModDown(res_ax, final_accum.AxConstView());
+    res.SetScale(pt_scale_ * input_scale);
+  }
 }
 
 template <typename word>
@@ -573,7 +579,11 @@ void HoistHandler<word>::EvaluateMinKSGiantStep(
     first = false;
     prev_gs_idx = gs_idx;
   }
-  context->Rescale(res, accum);
+  if (rescale_) {
+    context->Rescale(res, accum);
+  } else {
+    context->Copy(res, accum);
+  }
 }
 
 template <typename word>
