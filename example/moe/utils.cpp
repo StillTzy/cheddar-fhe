@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "extension/LinearTransform.h"
+#include "extension/UnscaledLinearTransform.h"
 
 namespace cheddar::moe::utils {
 namespace {
@@ -54,29 +55,46 @@ StripedMatrix MatrixBuilder::Finish() { return std::move(matrix_); }
 
 class PreparedTransform::Impl {
  public:
-  Impl(ConstContextPtr<Word> context, const StripedMatrix& matrix,
-       int input_level)
-      : input_level(input_level) {
-    const auto [baby_steps, giant_steps] = ChooseBsgs(matrix);
-    const double plaintext_scale =
-        context->param_.GetRescalePrimeProd(input_level);
-    transform = std::make_unique<LinearTransform<Word>>(
-        context, matrix, input_level, plaintext_scale, baby_steps,
-        giant_steps);
+  Impl(ConstContextPtr<Word> context, StripedMatrix matrix, int input_level,
+       bool centered_min_key, bool rescale_output, double plaintext_scale)
+      : input_level(input_level), rescale_output(rescale_output) {
+    if (plaintext_scale == 0.0) {
+      plaintext_scale = context->param_.GetRescalePrimeProd(input_level);
+    }
+    if (centered_min_key) {
+      centered_transform = std::make_unique<UnscaledLinearTransform<Word>>(
+          context, std::move(matrix), input_level, plaintext_scale);
+    } else {
+      const auto [baby_steps, giant_steps] = ChooseBsgs(matrix);
+      transform = std::make_unique<LinearTransform<Word>>(
+          context, matrix, input_level, plaintext_scale, baby_steps,
+          giant_steps, 0, 0, rescale_output);
+    }
   }
 
   int input_level;
+  bool rescale_output;
   std::unique_ptr<LinearTransform<Word>> transform;
+  std::unique_ptr<UnscaledLinearTransform<Word>> centered_transform;
 };
 
 PreparedTransform::PreparedTransform(ConstContextPtr<Word> context,
-                                     StripedMatrix matrix, int input_level)
-    : impl_(std::make_unique<Impl>(context, matrix, input_level)) {}
+                                     StripedMatrix matrix, int input_level,
+                                     bool centered_min_key,
+                                     bool rescale_output,
+                                     double plaintext_scale)
+    : impl_(std::make_unique<Impl>(context, std::move(matrix), input_level,
+                                   centered_min_key, rescale_output,
+                                   plaintext_scale)) {}
 
 PreparedTransform::~PreparedTransform() = default;
 
 void PreparedTransform::AddRequiredRotations(EvkRequest& request) const {
-  impl_->transform->AddRequiredRotations(request);
+  if (impl_->centered_transform) {
+    impl_->centered_transform->AddRequiredRotations(request);
+  } else {
+    impl_->transform->AddRequiredRotations(request);
+  }
 }
 
 void PreparedTransform::Evaluate(ConstContextPtr<Word> context, Ct& result,
@@ -88,7 +106,17 @@ void PreparedTransform::Evaluate(ConstContextPtr<Word> context, Ct& result,
         std::to_string(impl_->input_level) + ", got " +
         std::to_string(Level(*context, input)));
   }
-  impl_->transform->Evaluate(context, result, input, keys);
+  if (impl_->centered_transform) {
+    Ct unscaled;
+    impl_->centered_transform->Evaluate(context, unscaled, input, keys);
+    if (impl_->rescale_output) {
+      context->Rescale(result, unscaled);
+    } else {
+      result = std::move(unscaled);
+    }
+  } else {
+    impl_->transform->Evaluate(context, result, input, keys);
+  }
 }
 
 CkksOps::CkksOps(ConstContextPtr<Word> context,

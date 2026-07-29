@@ -23,7 +23,7 @@ UnscaledLinearTransform<word>::UnscaledLinearTransform(
     throw std::invalid_argument(
         "UnscaledLinearTransform: matrix must be non-empty and square");
   }
-  if (input_level <= 0 || plaintext_scale <= 0.0) {
+  if (input_level < 0 || plaintext_scale <= 0.0) {
     throw std::invalid_argument(
         "UnscaledLinearTransform: invalid level or plaintext scale");
   }

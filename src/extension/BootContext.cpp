@@ -166,6 +166,13 @@ void BootContext<word>::PrepareEvalSpecialFFT(int num_slots,
 }
 
 template <typename word>
+void BootContext<word>::ReleaseBootstrappingPrecomputation() {
+  eval_fft_.clear();
+  boot_variant_.clear();
+  eval_mod_.reset();
+}
+
+template <typename word>
 bool BootContext<word>::IsBootPrepared(int num_slots) const {
   return (eval_mod_ != nullptr) &&
          (eval_fft_.find(num_slots) != eval_fft_.end());

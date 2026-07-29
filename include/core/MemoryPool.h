@@ -1,18 +1,16 @@
 #pragma once
 
-#include <rmm/mr/device/binning_memory_resource.hpp>
 #include <rmm/mr/device/cuda_async_memory_resource.hpp>
 #include <rmm/mr/device/per_device_resource.hpp>
 
 #include "core/Parameter.h"
 
 namespace cheddar {
-// After the creation of an MemoryPool object, all memory allocations on the
-// current device uses binning_memory_resouce.
+// Owns the stream-ordered CUDA pool used by all allocations on this device.
+// A single size-agnostic pool lets sequential FHE stages reuse released blocks.
 
 class MemoryPool {
   using DefaultUpstream = rmm::mr::cuda_async_memory_resource;
-  using MemoryPoolBase = rmm::mr::binning_memory_resource<DefaultUpstream>;
 
  public:
   template <typename word>
@@ -21,7 +19,6 @@ class MemoryPool {
 
  private:
   DefaultUpstream base_;
-  MemoryPoolBase memory_pool_;
 };
 
 }  // namespace cheddar

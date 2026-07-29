@@ -221,6 +221,21 @@ const EvkMap<word> &UserInterface<word>::GetEvkMap() const {
 }
 
 template <typename word>
+std::size_t UserInterface<word>::ReleaseRotationKeys() {
+  std::size_t released = 0;
+  for (auto iterator = evk_map_.begin(); iterator != evk_map_.end();) {
+    if (iterator->first > 0 &&
+        iterator->first != EvkMap<word>::kConjugationKeyIndex) {
+      iterator = evk_map_.erase(iterator);
+      ++released;
+    } else {
+      ++iterator;
+    }
+  }
+  return released;
+}
+
+template <typename word>
 void UserInterface<word>::PrepareSecrets() {
   int degree = context_->param_.degree_;
   int num_total_primes = all_primes_.size();

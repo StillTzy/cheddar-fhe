@@ -30,7 +30,9 @@ class MatrixBuilder {
 class PreparedTransform {
  public:
   PreparedTransform(ConstContextPtr<Word> context, StripedMatrix matrix,
-                    int input_level);
+                    int input_level, bool centered_min_key = false,
+                    bool rescale_output = true,
+                    double plaintext_scale = 0.0);
   ~PreparedTransform();
 
   PreparedTransform(const PreparedTransform&) = delete;

@@ -788,6 +788,7 @@ class RoutingEngine::Impl {
       Debug("Final:scored_mask[" + std::to_string(block) + "]",
             result.scored_masks[block]);
     }
+    result.stage1_selected_scores = std::move(selected_scores);
 
     cudaDeviceSynchronize();
     const double elapsed =

@@ -69,6 +69,11 @@ class UserInterface {
    */
   const EvkMap<word> &GetEvkMap() const;
 
+  // Drop stage-specific rotation keys while preserving the secret and all
+  // special evaluation keys. Later PrepareRotationKey calls regenerate only
+  // the rotations needed by the next stage from the same secret.
+  std::size_t ReleaseRotationKeys();
+
   /**
    * @brief Prepare a rotation key for the given rotation distance.
    *

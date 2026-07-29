@@ -265,11 +265,15 @@ bool Verify(const CryptoEnvironment& environment, const RoutingConfig& config,
             const std::vector<std::vector<bool>>& expected,
             const std::vector<Ciphertext<Word>>& rank_masks,
             const std::vector<Ciphertext<Word>>& scored_masks,
+            const std::vector<Ciphertext<Word>>& stage1_selected_scores,
             const std::string& debug_directory) {
   if (rank_masks.size() != config.NumStage2Ciphertexts() ||
-      scored_masks.size() != config.NumStage2Ciphertexts()) {
+      scored_masks.size() != config.NumStage2Ciphertexts() ||
+      stage1_selected_scores.size() != config.NumStage1Ciphertexts()) {
     std::cerr << "Unexpected mask counts: rank=" << rank_masks.size()
-              << ", scored=" << scored_masks.size() << std::endl;
+              << ", scored=" << scored_masks.size()
+              << ", stage1_selected=" << stage1_selected_scores.size()
+              << std::endl;
     return false;
   }
 
@@ -282,6 +286,49 @@ bool Verify(const CryptoEnvironment& environment, const RoutingConfig& config,
   }
   for (const auto& mask : scored_masks) {
     decoded_scored.push_back(Decrypt(environment, mask));
+  }
+  std::vector<std::vector<Complex>> decoded_selected;
+  decoded_selected.reserve(stage1_selected_scores.size());
+  for (const auto& selected : stage1_selected_scores) {
+    decoded_selected.push_back(Decrypt(environment, selected));
+  }
+
+  std::vector<std::vector<bool>> stage1_expected(
+      config.num_experts,
+      std::vector<bool>(config.sequence_length, false));
+  for (std::size_t token = 0; token < config.sequence_length; ++token) {
+    std::vector<std::pair<double, std::size_t>> candidates;
+    for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+      candidates.emplace_back(scores[expert][token], expert);
+    }
+    std::sort(candidates.begin(), candidates.end(), std::greater<>());
+    for (std::size_t rank = 0; rank < config.top_k; ++rank) {
+      stage1_expected[candidates[rank].second][token] = true;
+    }
+  }
+  std::size_t selected_support_mismatch = 0;
+  double selected_squared_error = 0.0;
+  double selected_max_error = 0.0;
+  double selected_padding_max_abs = 0.0;
+  for (std::size_t expert = 0; expert < config.PaddedExperts(); ++expert) {
+    const std::size_t ciphertext = expert / config.stage1_rows;
+    const std::size_t local_expert = expert % config.stage1_rows;
+    for (std::size_t token = 0; token < config.sequence_length; ++token) {
+      const std::size_t slot =
+          local_expert * config.stage1_rows * config.sequence_length + token;
+      const double actual = decoded_selected[ciphertext][slot].real();
+      if (expert >= config.num_experts) {
+        selected_padding_max_abs =
+            std::max(selected_padding_max_abs, std::abs(actual));
+        continue;
+      }
+      const bool selected = stage1_expected[expert][token];
+      const double reference = selected ? scores[expert][token] : 0.0;
+      if ((actual > 0.3) != selected) ++selected_support_mismatch;
+      const double error = std::abs(actual - reference);
+      selected_squared_error += error * error;
+      selected_max_error = std::max(selected_max_error, error);
+    }
   }
 
   std::size_t correct = 0;
@@ -373,6 +420,8 @@ bool Verify(const CryptoEnvironment& environment, const RoutingConfig& config,
   const double rmse = std::sqrt(squared_error / static_cast<double>(total));
   const double scored_rmse =
       std::sqrt(scored_squared_error / static_cast<double>(total));
+  const double selected_rmse =
+      std::sqrt(selected_squared_error / static_cast<double>(total));
   std::cout << "[Verification] accuracy=" << correct << "/" << total
             << " (" << std::fixed << std::setprecision(2)
             << 100.0 * static_cast<double>(correct) / static_cast<double>(total)
@@ -388,8 +437,16 @@ bool Verify(const CryptoEnvironment& environment, const RoutingConfig& config,
   std::cout << "[Verification] scored_support_mismatch="
             << scored_support_mismatch << ", scored_RMSE=" << scored_rmse
             << ", scored_max_abs_error=" << scored_max_error << std::endl;
+  std::cout << "[Verification] selected_support_mismatch="
+            << selected_support_mismatch
+            << ", selected_weighted_RMSE=" << selected_rmse
+            << ", selected_weighted_max_abs_error=" << selected_max_error
+            << ", selected_padding_max_abs=" << selected_padding_max_abs
+            << std::endl;
   return false_positive == 0 && false_negative == 0 &&
-         dominant_row_violations == 0 && scored_support_mismatch == 0;
+         dominant_row_violations == 0 && scored_support_mismatch == 0 &&
+         selected_support_mismatch == 0 && selected_max_error < 8e-2 &&
+         selected_padding_max_abs < 8e-2;
 }
 
 }  // namespace
@@ -525,8 +582,22 @@ int main(int argc, char** argv) {
               << median << ", min_s=" << sorted_samples.front()
               << ", max_s=" << sorted_samples.back() << std::endl;
 
+    auto print_metadata = [&](const std::string& label,
+                              const std::vector<Ciphertext<Word>>& values) {
+      const auto np = values.front().GetNP();
+      std::cout << "[Metadata] " << label << " count=" << values.size()
+                << " level=" << environment.parameters->NPToLevel(np)
+                << " scale=" << std::scientific << std::setprecision(12)
+                << values.front().GetScale() << " NP(main=" << np.num_main_
+                << ",ter=" << np.num_ter_ << ",aux=" << np.num_aux_ << ")"
+                << std::endl;
+    };
+    print_metadata("rank_masks", result.rank_masks);
+    print_metadata("scored_masks", result.scored_masks);
+    print_metadata("stage1_selected_scores", result.stage1_selected_scores);
     return Verify(environment, config, gate_scores, expected,
-                  result.rank_masks, result.scored_masks, debug_directory)
+                  result.rank_masks, result.scored_masks,
+                  result.stage1_selected_scores, debug_directory)
                ? 0
                : 1;
   } catch (const std::exception& error) {

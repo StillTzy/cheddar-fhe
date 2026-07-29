@@ -110,6 +110,15 @@ class BootContext : public Context<word>,
   void PrepareEvalSpecialFFT(int num_slots,
                              BootVariant variant = BootVariant::kNormal);
 
+  /**
+   * @brief Releases prepared EvalMod and special-FFT plaintexts after a
+   * bootstrapping stage has finished.
+   *
+   * Ciphertexts, the context, and evaluation keys are unaffected. A later
+   * bootstrapping stage may call PrepareEvalMod/PrepareEvalSpecialFFT again.
+   */
+  void ReleaseBootstrappingPrecomputation();
+
   // 2. Retrieve required rotation distances for performing bootstrapping.
 
   /**

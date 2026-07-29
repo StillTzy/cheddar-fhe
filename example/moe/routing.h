@@ -37,6 +37,9 @@ struct RoutingConfig {
 struct RoutingResult {
   std::vector<Ciphertext<RoutingWord>> rank_masks;
   std::vector<Ciphertext<RoutingWord>> scored_masks;
+  // Stage-1 masked selected scores. Dense Combine consumes these ciphertexts
+  // directly; sparse Combine continues to consume scored_masks.
+  std::vector<Ciphertext<RoutingWord>> stage1_selected_scores;
 };
 
 using DebugHandler = std::function<void(
