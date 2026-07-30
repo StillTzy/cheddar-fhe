@@ -321,6 +321,7 @@ class RotAccDispatch::Impl {
           mask_level - 3);
     }
     interface.PrepareRotationKey(request);
+    rotation_requests = request;
     prepared = true;
   }
 
@@ -484,6 +485,7 @@ class RotAccDispatch::Impl {
   Plaintext<Word> pos0_mask;
   int mask_level = -1;
   double mask_scale = 0.0;
+  EvkRequest rotation_requests;
   bool prepared = false;
 };
 
@@ -513,5 +515,8 @@ std::vector<RotAccDispatch::Ct> RotAccDispatch::CompactToExpertInput(
 
 int RotAccDispatch::InputMaskLevel() const { return impl_->mask_level; }
 int RotAccDispatch::OutputLevel() const { return impl_->mask_level - 3; }
+const EvkRequest& RotAccDispatch::RotationRequests() const {
+  return impl_->rotation_requests;
+}
 
 }  // namespace cheddar::moe

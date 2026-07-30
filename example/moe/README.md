@@ -1,16 +1,19 @@
 # Cheddar MoE examples
 
-This directory ports the matrix-routing path from
+This directory ports the encrypted MoE path from
 `ckks-framework/he-modules/example/moe` to Cheddar-native operations.
 
-The initial baseline intentionally supports the paper configuration only:
+The reusable components currently cover:
 
-- polynomial degree: `2^16` (`32768` CKKS slots)
-- sequence length: `128`
-- experts: `8`
-- top-k: `2`
-- capacity factor: `2`
-- Stage 2 token block: `64`
+- Gate, grouped HE_EXP1/Goldschmidt Softmax, and Stage-1 cube handoff;
+- two-stage balanced Routing, Dispatch, and weighted Combine;
+- degree-127 GELU and SwiGLU Expert FFNs; and
+- a final-decrypt-only Dispatch -> GELU Expert -> Combine integration test.
+
+All encrypted examples use polynomial degree `2^16` (`32768` CKKS slots) and
+`parameters/bootparam_40_64bit.json`. The Routing core still accepts only its
+validated `(E, K)` configurations; standalone Softmax supports additional
+expert counts.
 
 The ciphertext layouts and the `15 -> 15 -> 27` composite sign polynomial are
 kept consistent with the source implementation. Cheddar `LinearTransform`,
@@ -22,19 +25,24 @@ The implementation is organized by responsibility:
 
 - `common/`: shared CKKS helpers (`utils`) and the `Word` layout type.
 - `routing/`: MoE layouts, masks, thresholds, the reusable `15 -> 15 -> 27`
-  composite-sign wrapper, two-stage routing, the `routing_matrix` executable,
-  and routing debug tools.
+  composite-sign wrapper, Gate/Softmax frontend, two-stage routing,
+  `routing_matrix` and `softmax_matrix`, and routing debug tools.
 - `dispatch/`: naive, rotation-accumulation, and CCMM dispatch implementations,
   the `dispatch_matrix` executable, and dispatch debug tools.
 - `combine/`: naive, rotation-accumulation, dense, and CCMM combine
   implementations plus the `combine_matrix` executable and its debug tool.
+- `expert/`: shared Expert packing and streaming PCMM, GELU and SwiGLU FFNs,
+  `expert_matrix`, `expert_pipeline_matrix`, and Expert log analysis.
 
-The three executables retain their existing target names and build output paths:
+The main executables are:
 
 ```text
 build/example/moe/routing_matrix
+build/example/moe/softmax_matrix
 build/example/moe/dispatch_matrix
 build/example/moe/combine_matrix
+build/example/moe/expert_matrix
+build/example/moe/expert_pipeline_matrix
 ```
 
 Configure and build for an A100 with at most 32 build jobs:
@@ -46,7 +54,7 @@ cmake -S . -B build \
   -DUSE_GMP=ON \
   -DBUILD_UNITTEST=OFF \
   -DBUILD_MOE_EXAMPLE=ON
-cmake --build build --target routing_matrix -j32
+cmake --build build --target softmax_matrix expert_matrix expert_pipeline_matrix -j32
 ```
 
 Build the dispatch or combine example by selecting its target instead:
@@ -56,10 +64,13 @@ cmake --build build --target dispatch_matrix -j32
 cmake --build build --target combine_matrix -j32
 ```
 
-The layout-only check does not create a CUDA context:
+Layout-only checks do not create a CUDA context:
 
 ```bash
 CUDA_VISIBLE_DEVICES='' ./build/example/moe/routing_matrix --check-layout
+CUDA_VISIBLE_DEVICES='' ./build/example/moe/softmax_matrix --check-layout
+CUDA_VISIBLE_DEVICES='' ./build/example/moe/expert_matrix --check-layout
+CUDA_VISIBLE_DEVICES='' ./build/example/moe/expert_pipeline_matrix --check-layout
 ```
 
 Run the encrypted routing and plaintext-reference verification only on an idle
@@ -67,13 +78,33 @@ GPU:
 
 ```bash
 CUDA_VISIBLE_DEVICES=<idle-gpu> ./build/example/moe/routing_matrix
+CUDA_VISIBLE_DEVICES=<idle-gpu> ./build/example/moe/softmax_matrix --skip-routing
+CUDA_VISIBLE_DEVICES=<idle-gpu> ./build/example/moe/expert_matrix --activation gelu
+CUDA_VISIBLE_DEVICES=<idle-gpu> ./build/example/moe/expert_pipeline_matrix \
+  --warmup 1 --runs 5
 ```
 
 The debug helpers are colocated with their implementation:
 
 ```bash
 python3 example/moe/routing/analyze_sign_precision.py ...
+python3 example/moe/routing/analyze_softmax_debug.py SOFTMAX_LOG
 python3 example/moe/dispatch/analyze_dispatch_debug.py ...
 python3 example/moe/combine/analyze_combine_debug.py ...
+python3 example/moe/expert/analyze_expert_debug.py EXPERT_LOG
 bash example/moe/routing/compare_routing_debug.sh ORIGINAL_DEBUG_DIR CHEDDAR_DEBUG_DIR
 ```
+
+Expert timing deliberately separates plaintext transform construction and
+encoding (`*_prepare_ms`) from synchronized encrypted evaluation
+(`core_ms`). Performance comparisons use the latter only. Cold-start and
+program wall time remain useful deployment metrics, but are never presented as
+online HE compute time.
+
+The formal degree-127 activation polynomial is defined on `[-1, 1]`. Inputs
+whose linear projections leave this interval are reported as correctness
+failures; the harness does not clip, repair, decrypt/re-encrypt, or widen the
+reference. GELU output reaches level 2 from the current Dispatch level-1
+boundary and can feed non-fused Combine directly. SwiGLU currently reaches
+level 1, one level below that Combine contract, so its full sparse integration
+is intentionally reported as unsupported rather than levelled up.

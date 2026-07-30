@@ -185,6 +185,7 @@ class EvalPoly {
   static inline std::vector<std::vector<double>> plain_chebyshev_basis_{};
 
   std::vector<double> coefficients_;
+  bool preserve_degree_;
   EvalPolyType type_;
   bool chebyshev_;
 
@@ -201,7 +202,8 @@ class EvalPoly {
 
  public:
   EvalPoly(const std::vector<double> &coefficients, int input_level,
-           double input_scale, double target_scale, bool chebyshev = false);
+           double input_scale, double target_scale, bool chebyshev = false,
+           bool preserve_degree = false);
 
   // disable copying (or moving also)
   EvalPoly(const EvalPoly &) = delete;

@@ -10,6 +10,10 @@
 namespace cheddar::moe {
 namespace {
 
+bool IsPowerOfTwo(std::size_t value) {
+  return value != 0 && (value & (value - 1)) == 0;
+}
+
 int NormalizeRotation(std::size_t slots, long long rotation) {
   const long long modulus = static_cast<long long>(slots);
   rotation %= modulus;
@@ -88,6 +92,11 @@ class NaiveCombine::Impl {
         debug_handler(std::move(debug_handler)) {
     this->config.Validate();
     tokens_per_ct = this->config.NaiveTokensPerCiphertext();
+    if (!IsPowerOfTwo(tokens_per_ct) ||
+        this->config.block_size % tokens_per_ct != 0) {
+      throw std::invalid_argument(
+          "NaiveCombine has incompatible sequential expert layout");
+    }
     token_cts_per_block = this->config.block_size / tokens_per_ct;
   }
 

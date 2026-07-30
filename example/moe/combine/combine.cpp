@@ -145,11 +145,6 @@ void CombineConfig::Validate() const {
       num_slots % Stage1BlockSlots() != 0) {
     throw std::invalid_argument("CombineConfig has incompatible Stage-1 layout");
   }
-  const std::size_t tokens_per_ct = NaiveTokensPerCiphertext();
-  if (!IsPowerOfTwo(tokens_per_ct) || block_size % tokens_per_ct != 0) {
-    throw std::invalid_argument(
-        "CombineConfig has incompatible naive sequential layout");
-  }
 }
 
 std::size_t CombineConfig::CubeSlots() const {

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -78,5 +79,8 @@ std::vector<Complex> ApplyPlain(const StripedMatrix& matrix,
 std::vector<Complex> ReplicatePlain(std::vector<Complex> value,
                                     std::size_t first_step,
                                     std::size_t limit);
+std::vector<double> ChebyshevCoefficients(
+    int degree, double range_min, double range_max,
+    const std::function<double(double)>& function);
 
 }  // namespace cheddar::moe::utils

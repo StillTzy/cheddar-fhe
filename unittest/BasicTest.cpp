@@ -21,6 +21,19 @@ TEST(PrimeUtils, FindsPrimitiveRootForLargeNttPrime) {
       cheddar::primeutil::PowMod<std::uint64_t>(root, order / 2, prime), 1U);
 }
 
+TEST(EvalPolyMetadata, PreservesRequestedDegreeWhenEnabled) {
+  std::vector<double> coefficients(128, 0.0);
+  coefficients[0] = 0.5;
+  coefficients[1] = 0.25;
+  coefficients[2] = 0.125;
+  coefficients[127] = 1e-12;
+  EvalPoly<word> default_polynomial(coefficients, 10, 1.0, 1.0, true);
+  EvalPoly<word> preserved_polynomial(coefficients, 10, 1.0, 1.0, true,
+                                      /*preserve_degree=*/true);
+  EXPECT_EQ(default_polynomial.GetPolyDegree(), 2);
+  EXPECT_EQ(preserved_polynomial.GetPolyDegree(), 127);
+}
+
 TEST_P(Testbed32, EncodeDecode) {
   std::cout << "Encode and Decode functions exist for test purposes and their "
                "performance is not a priority."

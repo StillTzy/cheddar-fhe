@@ -76,6 +76,7 @@ class RotAccDispatch {
 
   int InputMaskLevel() const;
   int OutputLevel() const;
+  const EvkRequest& RotationRequests() const;
 
  private:
   class Impl;

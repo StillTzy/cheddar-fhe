@@ -687,8 +687,10 @@ double EvalPolyNode<word>::PlainEvaluate(std::map<int, double> &basis) const {
 template <typename word>
 EvalPoly<word>::EvalPoly(const std::vector<double> &coefficients,
                          int input_level, double input_scale,
-                         double target_scale, bool chebyshev)
+                         double target_scale, bool chebyshev,
+                         bool preserve_degree)
     : coefficients_{coefficients},
+      preserve_degree_{preserve_degree},
       type_{DetermineType()},
       chebyshev_{chebyshev},
       input_level_{input_level},
@@ -698,7 +700,18 @@ EvalPoly<word>::EvalPoly(const std::vector<double> &coefficients,
 
 template <typename word>
 EvalPolyType EvalPoly<word>::DetermineType() {
-  RemoveZero(coefficients_);
+  if (preserve_degree_) {
+    for (auto &coefficient : coefficients_) {
+      if (Abs(coefficient) < kZeroCoeffThreshold) coefficient = 0;
+    }
+    if (!coefficients_.empty() &&
+        Abs(coefficients_.back()) <= kZeroCoeffThreshold) {
+      coefficients_.back() = std::nextafter(
+          kZeroCoeffThreshold, std::numeric_limits<double>::infinity());
+    }
+  } else {
+    RemoveZero(coefficients_);
+  }
   AssertTrue(GetPolyDegree() >= 2,
              "Use EvalPoly for at least >= 2 degree poly.");
   int degree = GetPolyDegree();
