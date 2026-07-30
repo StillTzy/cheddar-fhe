@@ -1,6 +1,8 @@
 #include "dispatch_ccmm.h"
 
+#include <chrono>
 #include <cmath>
+#include <iomanip>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -240,11 +242,12 @@ class CCMMDispatch::Impl {
 
   Impl(std::shared_ptr<BootContext<Word>> context,
        UserInterface<Word>& interface, DispatchConfig config,
-       DispatchDebugHandler debug_handler)
+       DispatchDebugHandler debug_handler, bool profile_stages)
       : context(std::move(context)),
         interface(interface),
         config(std::move(config)),
-        debug_handler(std::move(debug_handler)) {
+        debug_handler(std::move(debug_handler)),
+        profile_stages(profile_stages) {
     this->config.Validate();
     if (this->config.top_t != this->config.block_size) {
       throw std::invalid_argument(
@@ -264,13 +267,13 @@ class CCMMDispatch::Impl {
     token_stage1 = std::make_unique<Transform>(
         context, BuildLaneRowToSigma(config), mask_level, token_stage_scale);
     const double mask_stage_scale = std::sqrt(input_rescale_prime);
-    mask_stage0.clear();
+    mask_spread_transforms.clear();
     for (std::size_t mask_ct = 0; mask_ct < config.num_mask_cts; ++mask_ct) {
-      mask_stage0.push_back(std::make_unique<Transform>(
+      mask_spread_transforms.push_back(std::make_unique<Transform>(
           context, BuildMaskToLaneRow(config, mask_ct), mask_level,
           mask_stage_scale));
     }
-    mask_stage1 = std::make_unique<Transform>(
+    mask_tau_transform = std::make_unique<Transform>(
         context, BuildLaneRowToTau(config), mask_level, mask_stage_scale);
 
     core = std::make_unique<jiang::JiangColumnPackingEngine<Word>>(
@@ -281,6 +284,7 @@ class CCMMDispatch::Impl {
         std::sqrt(context->param_.GetRescalePrimeProd(core_output_level));
     grouped_output = config.token_cts_per_expert_ct >= 4;
     output_stage0.clear();
+    output_stage1.reset();
     if (grouped_output) {
       for (std::size_t pack_lane = 0;
            pack_lane < config.token_cts_per_expert_ct; ++pack_lane) {
@@ -303,18 +307,18 @@ class CCMMDispatch::Impl {
     EvkRequest request;
     token_stage0->AddRequiredRotations(request);
     token_stage1->AddRequiredRotations(request);
-    for (const auto& transform : mask_stage0) {
+    for (const auto& transform : mask_spread_transforms) {
       transform->AddRequiredRotations(request);
     }
-    mask_stage1->AddRequiredRotations(request);
+    mask_tau_transform->AddRequiredRotations(request);
     core->AddRequiredRotations(request);
     for (const auto& transform : output_stage0) {
       transform->AddRequiredRotations(request);
     }
     output_stage1->AddRequiredRotations(request);
     const std::size_t period = config.block_size * config.block_size;
-    for (std::size_t expert = 1; expert < config.num_experts; ++expert) {
-      request.AddRequest(static_cast<int>(expert * period), mask_level);
+    if (config.num_experts > 1) {
+      request.AddRequest(static_cast<int>(period), mask_level);
     }
     for (std::size_t c_block = 1; c_block < config.num_c_blocks; ++c_block) {
       request.AddRequest(static_cast<int>(c_block * period), core_output_level);
@@ -361,11 +365,16 @@ class CCMMDispatch::Impl {
                   const Ct& input) const {
     Ct intermediate;
     stage0.Evaluate(context, intermediate, input, interface.GetEvkMap());
+    return FinishSharedAdapter(stage1, intermediate, input.GetScale());
+  }
+
+  Ct FinishSharedAdapter(const Transform& transform, const Ct& input,
+                         double output_scale) const {
     Ct unscaled;
-    stage1.Evaluate(context, unscaled, intermediate, interface.GetEvkMap());
+    transform.Evaluate(context, unscaled, input, interface.GetEvkMap());
     Ct result;
     context->Rescale(result, unscaled);
-    result.SetScale(input.GetScale());
+    result.SetScale(output_scale);
     return result;
   }
 
@@ -386,124 +395,196 @@ class CCMMDispatch::Impl {
 
     std::vector<JiangOperands> token_lhs_operands;
     token_lhs_operands.reserve(token_cts.size());
-    for (std::size_t token_ct = 0; token_ct < token_cts.size(); ++token_ct) {
-      try {
-        Ct prepared =
-            FusedAdapter(*token_stage0, *token_stage1, token_cts[token_ct]);
-        if (debug_handler && token_ct == 0) {
-          debug_handler("DispatchCCMM:prepared_sigma_token_ct0", prepared);
-        }
-        token_lhs_operands.push_back(
-            core->ComputeLhsOperands(context, prepared, interface.GetEvkMap()));
-      } catch (const std::exception& error) {
-        throw std::runtime_error("CCMM token adapter failed for ciphertext " +
-                                 std::to_string(token_ct) + ": " +
-                                 error.what());
+    double token_seconds = 0.0;
+    double shared_tau_seconds = 0.0;
+    double rolling_seconds = 0.0;
+    double mask_adapter_seconds = 0.0;
+    double mask_rhs_seconds = 0.0;
+    double jiang_seconds = 0.0;
+    double reduction_seconds = 0.0;
+    double output_stage0_seconds = 0.0;
+    double output_stage1_seconds = 0.0;
+    auto measure = [&](double& seconds, auto&& operation) {
+      if (!profile_stages) {
+        operation();
+        return;
       }
-    }
+      cudaDeviceSynchronize();
+      const auto start = std::chrono::steady_clock::now();
+      operation();
+      cudaDeviceSynchronize();
+      seconds += std::chrono::duration<double>(
+                     std::chrono::steady_clock::now() - start)
+                     .count();
+    };
+    measure(token_seconds, [&] {
+      for (std::size_t token_ct = 0; token_ct < token_cts.size(); ++token_ct) {
+        try {
+          Ct prepared =
+              FusedAdapter(*token_stage0, *token_stage1, token_cts[token_ct]);
+          if (debug_handler && token_ct == 0) {
+            debug_handler("DispatchCCMM:prepared_sigma_token_ct0", prepared);
+          }
+          token_lhs_operands.push_back(core->ComputeLhsOperands(
+              context, prepared, interface.GetEvkMap()));
+        } catch (const std::exception& error) {
+          throw std::runtime_error("CCMM token adapter failed for ciphertext " +
+                                   std::to_string(token_ct) + ": " +
+                                   error.what());
+        }
+      }
+    });
+    // Tau acts independently inside every Jiang period, so it commutes with
+    // expert alignment and the later copy from packed mask cubes to lanes.
+    std::vector<Ct> tau_masks(rank_masks.size());
+    measure(shared_tau_seconds, [&] {
+      for (std::size_t index = 0; index < rank_masks.size(); ++index) {
+        mask_tau_transform->Evaluate(context, tau_masks[index],
+                                     rank_masks[index],
+                                     interface.GetEvkMap());
+      }
+    });
     std::vector<Ct> outputs(config.num_experts * config.num_expert_cts);
     std::vector<std::uint8_t> output_initialized(outputs.size(), 0);
     const std::size_t period = config.block_size * config.block_size;
+    std::vector<Ct> rolling_tau_masks;
     for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+      // Keep the original library's rolling expert alignment: one reusable
+      // period rotation instead of a distinct expert*period key and rotation.
+      measure(rolling_seconds, [&] {
+        if (expert == 1) {
+          rolling_tau_masks.resize(tau_masks.size());
+          for (std::size_t index = 0; index < tau_masks.size(); ++index) {
+            rolling_tau_masks[index] =
+                RotateOrCopy(tau_masks[index], static_cast<int>(period));
+          }
+        } else if (expert > 1) {
+          for (auto& mask : rolling_tau_masks) {
+            mask = RotateOrCopy(mask, static_cast<int>(period));
+          }
+        }
+      });
+      const auto& current_tau_masks =
+          expert == 0 ? tau_masks : rolling_tau_masks;
+      JiangOperands mask_rhs_operands;
       Ct prepared_mask;
       std::uint8_t mask_initialized = 0;
-      for (std::size_t mask_ct = 0; mask_ct < config.num_mask_cts; ++mask_ct) {
-        const auto& input = rank_masks[mask_ct * config.num_r_blocks];
-        Ct aligned = RotateOrCopy(input, static_cast<int>(expert * period));
-        Ct part;
-        try {
-          part = FusedAdapter(*mask_stage0[mask_ct], *mask_stage1, aligned);
-        } catch (const std::exception& error) {
-          throw std::runtime_error(
-              "CCMM mask adapter failed for expert " + std::to_string(expert) +
-              ", mask ciphertext " + std::to_string(mask_ct) + ": " +
-              error.what());
+      measure(mask_adapter_seconds, [&] {
+        for (std::size_t mask_ct = 0; mask_ct < config.num_mask_cts;
+             ++mask_ct) {
+          const auto& input =
+              current_tau_masks[mask_ct * config.num_r_blocks];
+          Ct part;
+          try {
+            part = FinishSharedAdapter(*mask_spread_transforms[mask_ct], input,
+                                       rank_masks.front().GetScale());
+          } catch (const std::exception& error) {
+            throw std::runtime_error(
+                "CCMM mask adapter failed for expert " +
+                std::to_string(expert) + ", mask ciphertext " +
+                std::to_string(mask_ct) + ": " + error.what());
+          }
+          utils::CkksOps(context, interface)
+              .Accumulate(prepared_mask, mask_initialized, std::move(part));
         }
-        utils::CkksOps(context, interface)
-            .Accumulate(prepared_mask, mask_initialized, std::move(part));
-      }
+      });
       if (debug_handler && expert == 0) {
         debug_handler("DispatchCCMM:prepared_tau_mask_e0", prepared_mask);
       }
-
-      JiangOperands mask_rhs_operands;
-      try {
-        mask_rhs_operands = core->ComputeRhsOperands(context, prepared_mask,
-                                                     interface.GetEvkMap());
-      } catch (const std::exception& error) {
-        throw std::runtime_error(
-            "CCMM mask operand preparation failed for expert " +
-            std::to_string(expert) + ": " + error.what());
-      }
+      measure(mask_rhs_seconds, [&] {
+        try {
+          mask_rhs_operands = core->ComputeRhsOperands(
+              context, prepared_mask, interface.GetEvkMap());
+        } catch (const std::exception& error) {
+          throw std::runtime_error(
+              "CCMM mask operand preparation failed for expert " +
+              std::to_string(expert) + ": " + error.what());
+        }
+      });
 
       std::vector<Ct> packed_intermediates(config.num_expert_cts);
       std::vector<std::uint8_t> packed_initialized(config.num_expert_cts, 0);
       for (std::size_t token_ct = 0; token_ct < config.num_token_cts;
            ++token_ct) {
         Ct product;
-        try {
-          core->EvaluatePrepared(context, product, token_lhs_operands[token_ct],
-                                 mask_rhs_operands, interface.GetEvkMap());
-        } catch (const std::exception& error) {
-          throw std::runtime_error(
-              "CCMM Jiang core failed for expert " + std::to_string(expert) +
-              ", token ciphertext " + std::to_string(token_ct) + ": " +
-              error.what());
-        }
+        measure(jiang_seconds, [&] {
+          try {
+            core->EvaluatePrepared(context, product,
+                                   token_lhs_operands[token_ct],
+                                   mask_rhs_operands,
+                                   interface.GetEvkMap());
+          } catch (const std::exception& error) {
+            throw std::runtime_error(
+                "CCMM Jiang core failed for expert " +
+                std::to_string(expert) + ", token ciphertext " +
+                std::to_string(token_ct) + ": " + error.what());
+          }
+        });
         if (debug_handler && expert == 0 && token_ct == 0) {
           debug_handler("DispatchCCMM:jiang_product_e0_ct0", product);
         }
 
         Ct reduced;
-        context->Copy(reduced, product);
-        for (std::size_t c_block = 1; c_block < config.num_c_blocks;
-             ++c_block) {
-          Ct rotated =
-              RotateOrCopy(product, static_cast<int>(c_block * period));
-          Ct sum;
-          context->Add(sum, reduced, rotated);
-          reduced = std::move(sum);
-        }
-        const std::size_t pack_lane = token_ct % config.token_cts_per_expert_ct;
-        const std::size_t expert_ct = token_ct / config.token_cts_per_expert_ct;
-        const std::size_t output = expert * config.num_expert_cts + expert_ct;
+        measure(reduction_seconds, [&] {
+          context->Copy(reduced, product);
+          for (std::size_t c_block = 1; c_block < config.num_c_blocks;
+               ++c_block) {
+            Ct rotated =
+                RotateOrCopy(product, static_cast<int>(c_block * period));
+            Ct sum;
+            context->Add(sum, reduced, rotated);
+            reduced = std::move(sum);
+          }
+        });
+        const std::size_t pack_lane =
+            token_ct % config.token_cts_per_expert_ct;
+        const std::size_t expert_ct =
+            token_ct / config.token_cts_per_expert_ct;
+        const std::size_t output =
+            expert * config.num_expert_cts + expert_ct;
         if (!grouped_output) {
-          Ct dense;
-          try {
-            dense =
-                FusedAdapter(*output_stage0.front(), *output_stage1, reduced);
-          } catch (const std::exception& error) {
-            throw std::runtime_error(
-                "CCMM output adapter failed for expert " +
-                std::to_string(expert) + ", token ciphertext " +
-                std::to_string(token_ct) + ": " + error.what());
-          }
-          if (pack_lane != 0) {
-            dense = RotateOrCopy(
-                dense, NormalizeRotation(
-                           config.num_slots,
-                           -static_cast<long long>(
-                               pack_lane * config.dims_per_ct * config.top_t)));
-          }
-          utils::CkksOps(context, interface)
-              .Accumulate(outputs[output], output_initialized[output],
-                          std::move(dense));
+          measure(output_stage0_seconds, [&] {
+            Ct dense;
+            try {
+              dense =
+                  FusedAdapter(*output_stage0.front(), *output_stage1, reduced);
+            } catch (const std::exception& error) {
+              throw std::runtime_error(
+                  "CCMM output adapter failed for expert " +
+                  std::to_string(expert) + ", token ciphertext " +
+                  std::to_string(token_ct) + ": " + error.what());
+            }
+            if (pack_lane != 0) {
+              dense = RotateOrCopy(
+                  dense, NormalizeRotation(
+                             config.num_slots,
+                             -static_cast<long long>(pack_lane *
+                                                     config.dims_per_ct *
+                                                     config.top_t)));
+            }
+            utils::CkksOps(context, interface)
+                .Accumulate(outputs[output], output_initialized[output],
+                            std::move(dense));
+          });
           continue;
         }
 
-        Ct output_part;
-        try {
-          output_stage0[pack_lane]->Evaluate(context, output_part, reduced,
-                                             interface.GetEvkMap());
-        } catch (const std::exception& error) {
-          throw std::runtime_error(
-              "CCMM output stage0 failed for expert " + std::to_string(expert) +
-              ", token ciphertext " + std::to_string(token_ct) + ": " +
-              error.what());
-        }
-        utils::CkksOps(context, interface)
-            .Accumulate(packed_intermediates[expert_ct],
-                        packed_initialized[expert_ct], std::move(output_part));
+        measure(output_stage0_seconds, [&] {
+          Ct output_part;
+          try {
+            output_stage0[pack_lane]->Evaluate(context, output_part, reduced,
+                                               interface.GetEvkMap());
+          } catch (const std::exception& error) {
+            throw std::runtime_error(
+                "CCMM output stage0 failed for expert " +
+                std::to_string(expert) + ", token ciphertext " +
+                std::to_string(token_ct) + ": " + error.what());
+          }
+          utils::CkksOps(context, interface)
+              .Accumulate(packed_intermediates[expert_ct],
+                          packed_initialized[expert_ct],
+                          std::move(output_part));
+        });
       }
 
       if (!grouped_output) continue;
@@ -512,24 +593,41 @@ class CCMMDispatch::Impl {
         if (!packed_initialized[expert_ct]) {
           throw std::logic_error("CCMM output group was not initialized");
         }
-        Ct unscaled;
-        try {
-          output_stage1->Evaluate(context, unscaled,
-                                  packed_intermediates[expert_ct],
-                                  interface.GetEvkMap());
-        } catch (const std::exception& error) {
-          throw std::runtime_error(
-              "CCMM packed output stage1 failed for expert " +
-              std::to_string(expert) + ", expert ciphertext " +
-              std::to_string(expert_ct) + ": " + error.what());
-        }
-        Ct dense;
-        context->Rescale(dense, unscaled);
-        dense.SetScale(packed_intermediates[expert_ct].GetScale() /
-                       output_stage0.front()->GetPlaintextScale());
-        const std::size_t output = expert * config.num_expert_cts + expert_ct;
-        outputs[output] = std::move(dense);
+        measure(output_stage1_seconds, [&] {
+          Ct unscaled;
+          try {
+            output_stage1->Evaluate(context, unscaled,
+                                    packed_intermediates[expert_ct],
+                                    interface.GetEvkMap());
+          } catch (const std::exception& error) {
+            throw std::runtime_error(
+                "CCMM packed output stage1 failed for expert " +
+                std::to_string(expert) + ", expert ciphertext " +
+                std::to_string(expert_ct) + ": " + error.what());
+          }
+          Ct dense;
+          context->Rescale(dense, unscaled);
+          dense.SetScale(packed_intermediates[expert_ct].GetScale() /
+                         output_stage0.front()->GetPlaintextScale());
+          const std::size_t output =
+              expert * config.num_expert_cts + expert_ct;
+          outputs[output] = std::move(dense);
+        });
       }
+    }
+    if (profile_stages) {
+      std::cout << std::fixed << std::setprecision(6)
+                << "[Profile] dispatch_ccmm synchronized_diagnostic=true"
+                << " token_adapter_lhs_s=" << token_seconds
+                << " shared_mask_tau_s=" << shared_tau_seconds
+                << " rolling_mask_s=" << rolling_seconds
+                << " mask_adapter_s=" << mask_adapter_seconds
+                << " mask_rhs_s=" << mask_rhs_seconds
+                << " jiang_evaluate_s=" << jiang_seconds
+                << " cblock_reduction_s=" << reduction_seconds
+                << " output_stage0_s=" << output_stage0_seconds
+                << " output_stage1_s=" << output_stage1_seconds
+                << std::endl;
     }
     if (debug_handler && !outputs.empty()) {
       debug_handler("DispatchCCMM:dense_output_e0_ct0", outputs.front());
@@ -541,10 +639,11 @@ class CCMMDispatch::Impl {
   UserInterface<Word>& interface;
   DispatchConfig config;
   DispatchDebugHandler debug_handler;
+  bool profile_stages = false;
   std::unique_ptr<Transform> token_stage0;
   std::unique_ptr<Transform> token_stage1;
-  std::vector<std::unique_ptr<Transform>> mask_stage0;
-  std::unique_ptr<Transform> mask_stage1;
+  std::vector<std::unique_ptr<Transform>> mask_spread_transforms;
+  std::unique_ptr<Transform> mask_tau_transform;
   std::unique_ptr<jiang::JiangColumnPackingEngine<Word>> core;
   std::vector<std::unique_ptr<Transform>> output_stage0;
   std::unique_ptr<Transform> output_stage1;
@@ -556,10 +655,11 @@ class CCMMDispatch::Impl {
 CCMMDispatch::CCMMDispatch(std::shared_ptr<BootContext<Word>> context,
                            UserInterface<Word>& interface,
                            DispatchConfig config,
-                           DispatchDebugHandler debug_handler)
+                           DispatchDebugHandler debug_handler,
+                           bool profile_stages)
     : impl_(std::make_unique<Impl>(std::move(context), interface,
                                    std::move(config),
-                                   std::move(debug_handler))) {}
+                                   std::move(debug_handler), profile_stages)) {}
 
 CCMMDispatch::~CCMMDispatch() = default;
 

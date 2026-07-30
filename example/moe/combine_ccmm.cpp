@@ -44,44 +44,26 @@ class MatrixMapBuilder {
   StripedMatrix matrix_;
 };
 
-StripedMatrix BuildScoreToLaneRow(const CombineConfig& config,
-                                  std::size_t mask_local) {
+StripedMatrix BuildPackedScoresToSigma(const CombineConfig& config) {
   MatrixMapBuilder builder(config.num_slots);
   const std::size_t n = config.block_size;
   const std::size_t period = n * n;
-  const std::size_t source_base = mask_local * config.CubeSlots();
-  const std::size_t lanes = config.dims_per_expert_ct / n;
-  for (std::size_t lane = 0; lane < lanes; ++lane) {
-    const std::size_t target_base = lane * period;
-    for (std::size_t token = 0; token < n; ++token) {
-      for (std::size_t rank = 0; rank < n; ++rank) {
-        builder.Add(target_base + token * n + rank,
-                    source_base + rank * n + token);
-      }
-    }
-  }
-  return builder.Finish();
-}
-
-StripedMatrix BuildLaneRowToSigma(const CombineConfig& config) {
-  MatrixMapBuilder builder(config.num_slots);
-  const std::size_t n = config.block_size;
-  const std::size_t period = n * n;
-  const std::size_t lanes = config.num_slots / period;
-  for (std::size_t lane = 0; lane < lanes; ++lane) {
+  const std::size_t periods = config.num_slots / period;
+  for (std::size_t lane = 0; lane < periods; ++lane) {
     const std::size_t base = lane * period;
     for (std::size_t row = 0; row < n; ++row) {
       for (std::size_t column = 0; column < n; ++column) {
+        const std::size_t rank = (row + column) % n;
         builder.Add(base + jiang::ColumnPackedSlot(row, column, n),
-                    base + row * n + (row + column) % n);
+                    base + rank * n + row);
       }
     }
   }
   return builder.Finish();
 }
 
-StripedMatrix BuildExpertToLaneRow(const CombineConfig& config,
-                                   std::size_t rank_block) {
+StripedMatrix BuildExpertToTau(const CombineConfig& config,
+                               std::size_t rank_block) {
   MatrixMapBuilder builder(config.num_slots);
   const std::size_t n = config.block_size;
   const std::size_t period = n * n;
@@ -89,38 +71,14 @@ StripedMatrix BuildExpertToLaneRow(const CombineConfig& config,
   const std::size_t lanes = config.dims_per_expert_ct / n;
   for (std::size_t lane = 0; lane < lanes; ++lane) {
     const std::size_t target_base = lane * period;
-    for (std::size_t rank = 0; rank < n; ++rank) {
-      for (std::size_t dim = 0; dim < n; ++dim) {
-        const std::size_t source_dim = lane * n + dim;
-        builder.Add(target_base + rank * n + dim,
+    for (std::size_t row = 0; row < n; ++row) {
+      for (std::size_t column = 0; column < n; ++column) {
+        const std::size_t rank = (row + column) % n;
+        const std::size_t source_dim = lane * n + column;
+        builder.Add(target_base + jiang::ColumnPackedSlot(row, column, n),
                     source_dim * config.top_t + rank_base + rank);
       }
     }
-  }
-  return builder.Finish();
-}
-
-StripedMatrix BuildLaneRowToTau(const CombineConfig& config) {
-  MatrixMapBuilder builder(config.num_slots);
-  const std::size_t n = config.block_size;
-  const std::size_t period = n * n;
-  const std::size_t lanes = config.num_slots / period;
-  for (std::size_t lane = 0; lane < lanes; ++lane) {
-    const std::size_t base = lane * period;
-    for (std::size_t row = 0; row < n; ++row) {
-      for (std::size_t column = 0; column < n; ++column) {
-        builder.Add(base + jiang::ColumnPackedSlot(row, column, n),
-                    base + ((row + column) % n) * n + column);
-      }
-    }
-  }
-  return builder.Finish();
-}
-
-StripedMatrix BuildIdentity(const CombineConfig& config) {
-  MatrixMapBuilder builder(config.num_slots);
-  for (std::size_t slot = 0; slot < config.num_slots; ++slot) {
-    builder.Add(slot, slot);
   }
   return builder.Finish();
 }
@@ -176,46 +134,41 @@ void ValidateScores(const BootContext<RoutingWord>& context,
   }
 }
 
+// The static layout maps are composed before construction, so each adapter
+// executes one transform and consumes the same single rescale as before.
 template <typename Word>
-class ComposedAdapter {
+class RescaledAdapter {
  public:
   using Ct = Ciphertext<Word>;
 
-  ComposedAdapter(ConstContextPtr<Word> context, StripedMatrix stage0_matrix,
-                  StripedMatrix stage1_matrix, int input_level) {
-    const double scale =
-        std::sqrt(context->param_.GetRescalePrimeProd(input_level));
-    stage0_ = std::make_unique<UnscaledLinearTransform<Word>>(
-        context, std::move(stage0_matrix), input_level, scale);
-    stage1_ = std::make_unique<UnscaledLinearTransform<Word>>(
-        context, std::move(stage1_matrix), input_level, scale);
+  RescaledAdapter(ConstContextPtr<Word> context, StripedMatrix matrix,
+                  int input_level) {
+    transform_ = std::make_unique<UnscaledLinearTransform<Word>>(
+        context, std::move(matrix), input_level,
+        context->param_.GetRescalePrimeProd(input_level));
   }
 
   void AddRequiredRotations(EvkRequest& request) const {
-    stage0_->AddRequiredRotations(request);
-    stage1_->AddRequiredRotations(request);
+    transform_->AddRequiredRotations(request);
   }
 
   void Evaluate(ConstContextPtr<Word> context, Ct& result, const Ct& input,
                 const EvkMap<Word>& keys) const {
-    Ct intermediate;
-    stage0_->Evaluate(context, intermediate, input, keys);
     Ct unscaled;
-    stage1_->Evaluate(context, unscaled, intermediate, keys);
+    transform_->Evaluate(context, unscaled, input, keys);
     context->Rescale(result, unscaled);
     result.SetScale(input.GetScale());
   }
 
  private:
-  std::unique_ptr<UnscaledLinearTransform<Word>> stage0_;
-  std::unique_ptr<UnscaledLinearTransform<Word>> stage1_;
+  std::unique_ptr<UnscaledLinearTransform<Word>> transform_;
 };
 
 }  // namespace
 
 class CCMMCombine::Impl {
  public:
-  using Adapter = ComposedAdapter<Word>;
+  using Adapter = RescaledAdapter<Word>;
   using OperandSet = jiang::JiangColumnPackingEngine<Word>::OperandSet;
 
   Impl(std::shared_ptr<BootContext<Word>> context,
@@ -232,25 +185,29 @@ class CCMMCombine::Impl {
   void Prepare(const std::vector<Ct>& scored_masks) {
     ValidateScores(*context, config, scored_masks);
     score_level = utils::Level(*context, scored_masks.front());
-    score_adapters.clear();
-    for (std::size_t local = 0; local < config.mask_blocks_per_ct; ++local) {
-      score_adapters.push_back(std::make_unique<Adapter>(
-          context, BuildScoreToLaneRow(config, local),
-          BuildLaneRowToSigma(config), score_level));
+    const double score_stage_scale =
+        std::sqrt(context->param_.GetRescalePrimeProd(score_level));
+    score_sigma_transform = std::make_unique<UnscaledLinearTransform<Word>>(
+        context, BuildPackedScoresToSigma(config), score_level,
+        score_stage_scale);
+    std::vector<Complex> score_mask(config.num_slots, Complex{0.0, 0.0});
+    const std::size_t period = config.block_size * config.block_size;
+    for (std::size_t slot = 0; slot < period; ++slot) {
+      score_mask[slot] = 1.0;
     }
+    context->encoder_.Encode(score_period_mask, score_level, score_stage_scale,
+                             score_mask);
     expert_adapters.clear();
     for (std::size_t rank_block = 0; rank_block < config.num_r_blocks;
          ++rank_block) {
       expert_adapters.push_back(std::make_unique<Adapter>(
-          context, BuildExpertToLaneRow(config, rank_block),
-          BuildLaneRowToTau(config), score_level));
+          context, BuildExpertToTau(config, rank_block), score_level));
     }
     core = std::make_unique<jiang::JiangColumnPackingEngine<Word>>(
         context, config.block_size, config.num_slots, score_level - 1);
     if (core->OutputLevel() > 0) {
       output_adapter = std::make_unique<Adapter>(
-          context, BuildIdentity(config), BuildLaneRowToInterleaved(config),
-          core->OutputLevel());
+          context, BuildLaneRowToInterleaved(config), core->OutputLevel());
       output_level = core->OutputLevel() - 1;
     } else {
       // At L0 the output cannot be rescaled again. A 2^11 adapter scale keeps
@@ -265,9 +222,7 @@ class CCMMCombine::Impl {
     }
 
     EvkRequest request;
-    for (const auto& adapter : score_adapters) {
-      adapter->AddRequiredRotations(request);
-    }
+    score_sigma_transform->AddRequiredRotations(request);
     for (const auto& adapter : expert_adapters) {
       adapter->AddRequiredRotations(request);
     }
@@ -277,9 +232,21 @@ class CCMMCombine::Impl {
     } else {
       low_level_output_adapter->AddRequiredRotations(request);
     }
-    const std::size_t period = config.block_size * config.block_size;
     if (config.num_experts > 1) {
       request.AddRequest(static_cast<int>(period), score_level);
+    }
+    for (std::size_t local = 1; local < config.mask_blocks_per_ct; ++local) {
+      request.AddRequest(static_cast<int>(local * config.CubeSlots()),
+                         score_level);
+    }
+    const std::size_t score_lane_count = config.dims_per_expert_ct /
+                                         config.block_size;
+    for (std::size_t lanes = 1; lanes < score_lane_count; lanes *= 2) {
+      request.AddRequest(
+          NormalizeRotation(
+              config.num_slots,
+              -static_cast<long long>(lanes * period)),
+          score_level - 1);
     }
     const std::size_t output_dim_blocks = config.output_dims_per_ct /
                                           config.block_size;
@@ -361,13 +328,24 @@ class CCMMCombine::Impl {
                      .count();
     };
 
+    // Sigma is period-local, so it commutes with expert and c-block selection.
+    // Compute it once per packed score ciphertext instead of once per LHS.
+    std::vector<Ct> sigma_scores(scored_masks.size());
+    measure(score_seconds, [&] {
+      for (std::size_t index = 0; index < scored_masks.size(); ++index) {
+        score_sigma_transform->Evaluate(context, sigma_scores[index],
+                                        scored_masks[index],
+                                        interface.GetEvkMap());
+      }
+    });
+
     for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
       measure(rolling_seconds, [&] {
         if (expert == 1) {
           rolling_scores.resize(scored_masks.size());
           for (std::size_t index = 0; index < scored_masks.size(); ++index) {
             rolling_scores[index] =
-                RotateOrCopy(scored_masks[index], expert_rotation);
+                RotateOrCopy(sigma_scores[index], expert_rotation);
           }
         } else if (expert > 1) {
           for (auto& score : rolling_scores) {
@@ -375,7 +353,7 @@ class CCMMCombine::Impl {
           }
         }
       });
-      const auto& current_scores = expert == 0 ? scored_masks : rolling_scores;
+      const auto& current_scores = expert == 0 ? sigma_scores : rolling_scores;
 
       for (std::size_t rank_block = 0; rank_block < config.num_r_blocks;
            ++rank_block) {
@@ -385,11 +363,29 @@ class CCMMCombine::Impl {
                ++c_block) {
             const std::size_t mask_ct = c_block / config.mask_blocks_per_ct;
             const std::size_t mask_local = c_block % config.mask_blocks_per_ct;
-            Ct packed_score;
-            score_adapters[mask_local]->Evaluate(
-                context, packed_score,
+            // Align one cube, isolate its first expert period, then duplicate
+            // that period across the dimension lanes with doubling rotations.
+            Ct aligned = RotateOrCopy(
                 current_scores[mask_ct * config.num_r_blocks + rank_block],
-                interface.GetEvkMap());
+                static_cast<int>(mask_local * config.CubeSlots()));
+            Ct masked;
+            context->Mult(masked, aligned, score_period_mask);
+            Ct packed_score;
+            context->Rescale(packed_score, masked);
+            packed_score.SetScale(score_scale);
+            for (std::size_t lanes = 1;
+                 lanes < config.dims_per_expert_ct / config.block_size;
+                 lanes *= 2) {
+              Ct replicated = RotateOrCopy(
+                  packed_score,
+                  NormalizeRotation(
+                      config.num_slots,
+                      -static_cast<long long>(
+                          lanes * config.block_size * config.block_size)));
+              Ct expanded;
+              context->Add(expanded, packed_score, replicated);
+              packed_score = std::move(expanded);
+            }
             if (debug_handler && expert == 0 && rank_block == 0 &&
                 c_block == 0) {
               debug_handler("CombineCCMM:score_sigma_e0_r0_c0", packed_score);
@@ -483,7 +479,7 @@ class CCMMCombine::Impl {
       std::cout << std::fixed << std::setprecision(6)
                 << "[Profile] combine_ccmm synchronized_diagnostic=true"
                 << " rolling_score_s=" << rolling_seconds
-                << " score_adapter_lhs_s=" << score_seconds
+                << " score_prepare_lhs_s=" << score_seconds
                 << " expert_adapter_rhs_s=" << expert_seconds
                 << " jiang_evaluate_accum_s=" << jiang_seconds
                 << " output_adapter_s=" << output_seconds << std::endl;
@@ -499,7 +495,8 @@ class CCMMCombine::Impl {
   CombineConfig config;
   CombineDebugHandler debug_handler;
   bool profile_stages = false;
-  std::vector<std::unique_ptr<Adapter>> score_adapters;
+  std::unique_ptr<UnscaledLinearTransform<Word>> score_sigma_transform;
+  Plaintext<Word> score_period_mask;
   std::vector<std::unique_ptr<Adapter>> expert_adapters;
   std::unique_ptr<jiang::JiangColumnPackingEngine<Word>> core;
   std::unique_ptr<Adapter> output_adapter;

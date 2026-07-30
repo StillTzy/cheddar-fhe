@@ -308,23 +308,27 @@ void PrintFlow(const std::string& method, const Config& config,
     }
     std::cout << " output=L" << output_level << std::endl;
   } else if (method == "ccmm") {
-    const std::size_t score_adapters =
+    const std::size_t score_preparations =
         config.num_experts * config.num_r_blocks * config.num_c_blocks;
     const std::size_t expert_adapters = config.num_experts *
                                         config.num_r_blocks *
                                         config.num_expert_cts;
-    const std::size_t products = score_adapters * config.num_expert_cts;
+    const std::size_t products = score_preparations * config.num_expert_cts;
     const std::size_t output_adapters =
         config.num_expert_cts * config.num_c_blocks *
         (config.dims_per_expert_ct / config.output_dims_per_ct);
-    std::cout << "[Flow] ccmm score_adapter=" << score_adapters
-              << " lhs_operands=" << score_adapters
-              << " expert_adapter=" << expert_adapters
+    std::cout << "[Flow] ccmm score_sigma_shared="
+              << config.num_mask_cts * config.num_r_blocks
+              << " score_extract_broadcast=" << score_preparations
+              << " lhs_operands=" << score_preparations
+              << " expert_fused_adapter=" << expert_adapters
               << " rhs_operands=" << expert_adapters
               << " jiang_evaluate=" << products
               << " output_adapter=" << output_adapters << std::endl;
     std::cout << "[LevelPlan] ccmm scored=L" << input_level
-              << " input_adapters=L" << input_level - 1
+              << " score_sigma_unscaled=L" << input_level
+              << " score_extract_rescale=L" << input_level - 1
+              << " expert_adapter=L" << input_level - 1
               << " prepared_operands=L" << input_level - 2
               << " jiang_output=L" << input_level - 3
               << " output=L" << output_level << std::endl;

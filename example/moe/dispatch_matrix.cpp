@@ -257,14 +257,29 @@ class DebugRecorder {
   std::set<std::string> recorded_labels_;
 };
 
-Embeddings MakeEmbeddings(const Config& config) {
+struct SyntheticInputs {
+  Assignment assignment;
+  Embeddings embeddings;
+};
+
+SyntheticInputs MakeReferenceSyntheticInputs(const Config& config) {
   std::mt19937 generator(42);
+  SyntheticInputs inputs{
+      Assignment(config.num_experts, std::vector<int>(config.top_t, -1)),
+      Embeddings(config.sequence_length,
+                 std::vector<double>(config.hidden_size))};
+  for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+    std::vector<int> tokens(config.sequence_length);
+    std::iota(tokens.begin(), tokens.end(), 0);
+    std::shuffle(tokens.begin(), tokens.end(), generator);
+    for (std::size_t rank = 0; rank < config.top_t; ++rank) {
+      inputs.assignment[expert][rank] = tokens[rank];
+    }
+  }
   std::uniform_real_distribution<double> distribution(-1.0, 1.0);
-  Embeddings result(config.sequence_length,
-                    std::vector<double>(config.hidden_size));
-  for (auto& token : result)
+  for (auto& token : inputs.embeddings)
     for (double& value : token) value = distribution(generator);
-  return result;
+  return inputs;
 }
 
 std::vector<std::vector<double>> MakeScores(const Config& config) {
@@ -671,6 +686,7 @@ struct Options {
   std::string method = "all";
   bool integrated = false;
   bool check_layout = false;
+  bool profile_stages = false;
   std::string parameters =
       std::string(MOE_PARAMETER_DIR) + "/bootparam_40_64bit.json";
   std::string debug_dir;
@@ -693,6 +709,8 @@ Options Parse(int argc, char** argv) {
       options.integrated = true;
     else if (arg == "--check-layout")
       options.check_layout = true;
+    else if (arg == "--profile-stages")
+      options.profile_stages = true;
     else if (arg == "--parameters")
       options.parameters = next();
     else if (arg == "--debug-dir")
@@ -793,9 +811,9 @@ int main(int argc, char** argv) {
       return 0;
     }
     Environment env = LoadEnvironment(options.parameters);
-    Assignment assignment =
-        cheddar::moe::MakeSyntheticAssignment(options.config);
-    const Embeddings embeddings = MakeEmbeddings(options.config);
+    auto synthetic_inputs = MakeReferenceSyntheticInputs(options.config);
+    Assignment assignment = std::move(synthetic_inputs.assignment);
+    const Embeddings embeddings = std::move(synthetic_inputs.embeddings);
     std::unique_ptr<DebugRecorder> debug;
     if (!options.debug_dir.empty()) {
       debug = std::make_unique<DebugRecorder>(options.debug_dir, env);
@@ -884,7 +902,8 @@ int main(int argc, char** argv) {
     }
     if (method_enabled("ccmm")) {
       cheddar::moe::CCMMDispatch dispatch(env.context, *env.interface,
-                                          options.config, debug_handler);
+                                          options.config, debug_handler,
+                                          options.profile_stages);
       dispatch.Prepare(rank_masks);
       auto token = EncryptMessages(
           env, cheddar::moe::PackInterleavedTokens(options.config, embeddings),
