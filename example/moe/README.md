@@ -1,4 +1,4 @@
-# Cheddar MoE routing_matrix baseline
+# Cheddar MoE examples
 
 This directory ports the matrix-routing path from
 `ckks-framework/he-modules/example/moe` to Cheddar-native operations.
@@ -18,13 +18,24 @@ kept consistent with the source implementation. Cheddar `LinearTransform`,
 construction, plaintext encoding, and evaluation-key generation happen in
 `RoutingEngine::Prepare()` and are excluded from the core evaluation timer.
 
-The implementation is split by responsibility:
+The implementation is organized by responsibility:
 
-- `utils.{h,cpp}`: Cheddar level, rescale, rotation, plaintext, and prepared
-  linear-transform helpers with no MoE-specific semantics.
-- `composite_sign.{h,cpp}`: reusable `15 -> 15 -> 27` composite sign wrapper.
-- `routing.{h,cpp}`: MoE layouts, masks, thresholds, and two-stage routing.
-- `routing_matrix.cpp`: executable setup and plaintext-reference verification.
+- `common/`: shared CKKS helpers (`utils`) and the `Word` layout type.
+- `routing/`: MoE layouts, masks, thresholds, the reusable `15 -> 15 -> 27`
+  composite-sign wrapper, two-stage routing, the `routing_matrix` executable,
+  and routing debug tools.
+- `dispatch/`: naive, rotation-accumulation, and CCMM dispatch implementations,
+  the `dispatch_matrix` executable, and dispatch debug tools.
+- `combine/`: naive, rotation-accumulation, dense, and CCMM combine
+  implementations plus the `combine_matrix` executable and its debug tool.
+
+The three executables retain their existing target names and build output paths:
+
+```text
+build/example/moe/routing_matrix
+build/example/moe/dispatch_matrix
+build/example/moe/combine_matrix
+```
 
 Configure and build for an A100 with at most 32 build jobs:
 
@@ -38,6 +49,13 @@ cmake -S . -B build \
 cmake --build build --target routing_matrix -j32
 ```
 
+Build the dispatch or combine example by selecting its target instead:
+
+```bash
+cmake --build build --target dispatch_matrix -j32
+cmake --build build --target combine_matrix -j32
+```
+
 The layout-only check does not create a CUDA context:
 
 ```bash
@@ -49,4 +67,13 @@ GPU:
 
 ```bash
 CUDA_VISIBLE_DEVICES=<idle-gpu> ./build/example/moe/routing_matrix
+```
+
+The debug helpers are colocated with their implementation:
+
+```bash
+python3 example/moe/routing/analyze_sign_precision.py ...
+python3 example/moe/dispatch/analyze_dispatch_debug.py ...
+python3 example/moe/combine/analyze_combine_debug.py ...
+bash example/moe/routing/compare_routing_debug.sh ORIGINAL_DEBUG_DIR CHEDDAR_DEBUG_DIR
 ```

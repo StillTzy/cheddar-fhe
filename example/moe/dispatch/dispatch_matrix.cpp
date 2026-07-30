@@ -23,7 +23,7 @@
 #include "dispatch_ccmm.h"
 #include "dispatch_naive.h"
 #include "extension/BootParameter.h"
-#include "routing.h"
+#include "routing/routing.h"
 
 namespace {
 

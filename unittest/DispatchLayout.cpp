@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include "dispatch.h"
+#include "dispatch/dispatch.h"
 #include "extension/jiang/JiangColumnPacking.h"
 
 namespace {

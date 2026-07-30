@@ -10,7 +10,7 @@
 
 #include "extension/UnscaledLinearTransform.h"
 #include "extension/jiang/JiangColumnPacking.h"
-#include "utils.h"
+#include "common/utils.h"
 
 namespace cheddar::moe {
 namespace {

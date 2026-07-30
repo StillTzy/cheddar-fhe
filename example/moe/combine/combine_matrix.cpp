@@ -26,7 +26,7 @@
 #include "combine_dense.h"
 #include "combine_naive.h"
 #include "extension/BootParameter.h"
-#include "routing.h"
+#include "routing/routing.h"
 
 namespace {
 

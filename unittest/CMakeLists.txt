@@ -16,8 +16,8 @@ target_link_libraries(basic_test
                       PRIVATE cheddar gtest_main nlohmann_json::nlohmann_json)
 
 add_executable(dispatch_layout_test DispatchLayout.cpp
-               ${CMAKE_SOURCE_DIR}/example/moe/dispatch.cpp
-               ${CMAKE_SOURCE_DIR}/example/moe/utils.cpp)
+               ${CMAKE_SOURCE_DIR}/example/moe/dispatch/dispatch.cpp
+               ${CMAKE_SOURCE_DIR}/example/moe/common/utils.cpp)
 target_include_directories(dispatch_layout_test PRIVATE
                            ${CMAKE_SOURCE_DIR}/example/moe)
 target_link_libraries(dispatch_layout_test

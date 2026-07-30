@@ -4,7 +4,7 @@
 #include <string>
 #include <utility>
 
-#include "utils.h"
+#include "common/utils.h"
 
 namespace cheddar::moe {
 namespace {

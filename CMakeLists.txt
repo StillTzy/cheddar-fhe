@@ -33,7 +33,7 @@ message(STATUS "RMM source dir: ${rmm_SOURCE_DIR}")
 # options
 option(ENABLE_EXTENSION "Enable extension sources" ON)
 option(BUILD_UNITTEST "Build unit tests" ON)
-option(BUILD_MOE_EXAMPLE "Build the MoE routing example" OFF)
+option(BUILD_MOE_EXAMPLE "Build the MoE examples" OFF)
 option(USE_GMP "Use GMP instead of libtommath" OFF)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)

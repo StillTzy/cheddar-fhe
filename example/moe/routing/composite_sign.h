@@ -7,7 +7,7 @@
 
 #include "UserInterface.h"
 #include "extension/BootContext.h"
-#include "word.h"
+#include "common/word.h"
 
 namespace cheddar::moe {
 

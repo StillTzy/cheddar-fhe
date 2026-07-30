@@ -9,7 +9,7 @@
 #include <utility>
 
 #include "composite_sign.h"
-#include "utils.h"
+#include "common/utils.h"
 
 namespace cheddar::moe {
 namespace {
