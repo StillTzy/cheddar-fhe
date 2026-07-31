@@ -423,7 +423,14 @@ class RoutingEngine::Impl {
         interface_(interface),
         config_(std::move(config)),
         debug_handler_(std::move(debug_handler)),
-        sign_(context_, interface_, debug_handler_),
+        et_pair_sign_(context_, interface_, config_.comparisons.et_pair,
+                      debug_handler_),
+        et_topk_sign_(context_, interface_, config_.comparisons.et_topk,
+                      debug_handler_),
+        gt_pair_sign_(context_, interface_, config_.comparisons.gt_pair,
+                      debug_handler_),
+        gt_indicator_sign_(context_, interface_,
+                           config_.comparisons.gt_indicator, debug_handler_),
         ops_(context_, interface_) {
     config_.Validate();
   }
@@ -437,19 +444,36 @@ class RoutingEngine::Impl {
 
     const int fresh_level = context_->boot_param_.GetEndLevel();
     const double fresh_scale = context_->param_.GetScale(fresh_level);
-    const int sign_output_level = fresh_level - 5;
+    const int et_pair_input_level = fresh_level - 1;
+    const int et_pair_output_level =
+        et_pair_sign_.OutputLevel(et_pair_input_level);
+    const int gt_pair_input_level = fresh_level - 2;
+    const int gt_pair_output_level =
+        gt_pair_sign_.OutputLevel(gt_pair_input_level);
+    gt_pair_accumulation_level_ = gt_pair_output_level - 2;
+    // ET pair results still pass through a sum transform and two scalar
+    // rescale operations. Top-K needs two levels for its mask product, GT pair
+    // accumulation consumes two transform levels, and GT indicator must retain
+    // rank-mask L4+/scored-mask L3+ compatibility with Dispatch and Combine.
+    if (et_pair_output_level < 3 || gt_pair_accumulation_level_ < 0 ||
+        et_topk_sign_.OutputLevel(fresh_level) < 2 ||
+        gt_indicator_sign_.OutputLevel(fresh_level - 1) < 5) {
+      throw std::invalid_argument(
+          "Comparison configuration leaves insufficient downstream levels");
+    }
 
     stage1_diff_ = std::make_unique<PreparedTransform>(
         context_, MakeStage1DiffMatrix(config_), fresh_level);
     stage1_sum_ = std::make_unique<PreparedTransform>(
-        context_, MakeStage1SumMatrix(config_), sign_output_level);
+        context_, MakeStage1SumMatrix(config_), et_pair_output_level);
     if (config_.NumStage1Ciphertexts() > 1) {
       stage1_values_by_expert_ = std::make_unique<PreparedTransform>(
           context_, MakeStage1ValuesByExpertMatrix(config_), fresh_level);
       stage1_values_by_competitor_ = std::make_unique<PreparedTransform>(
           context_, MakeStage1ValuesByCompetitorMatrix(config_), fresh_level);
       stage1_transpose_sum_ = std::make_unique<PreparedTransform>(
-          context_, MakeStage1TransposeSumMatrix(config_), sign_output_level);
+          context_, MakeStage1TransposeSumMatrix(config_),
+          et_pair_output_level);
     }
 
     for (std::size_t source = 0; source < config_.NumStage1Ciphertexts();
@@ -467,17 +491,18 @@ class RoutingEngine::Impl {
     stage2_input_transpose_ = std::make_unique<PreparedTransform>(
         context_, MakeStage2InputTransposeMatrix(config_), stage2_input_level);
     stage2_sum_rows_ = std::make_unique<PreparedTransform>(
-        context_, MakeStage2SumRowsMatrix(config_), sign_output_level);
+        context_, MakeStage2SumRowsMatrix(config_), gt_pair_output_level);
     stage2_pair_transpose_ = std::make_unique<PreparedTransform>(
-        context_, MakeStage2PairTransposeMatrix(config_), sign_output_level);
+        context_, MakeStage2PairTransposeMatrix(config_),
+        gt_pair_output_level);
     stage2_sum_rows_after_transpose_ = std::make_unique<PreparedTransform>(
-        context_, MakeStage2SumRowsMatrix(config_), sign_output_level - 1);
+        context_, MakeStage2SumRowsMatrix(config_), gt_pair_output_level - 1);
     for (std::size_t shift = 0;
          shift < config_.Stage2BlocksPerCiphertext(); ++shift) {
       stage2_pair_transpose_sum_.push_back(
           std::make_unique<PreparedTransform>(
               context_, MakeStage2PairTransposeSumMatrix(config_, shift),
-              sign_output_level));
+              gt_pair_output_level));
     }
 
     EvkRequest request;
@@ -496,9 +521,10 @@ class RoutingEngine::Impl {
     }
     interface_.PrepareRotationKey(request);
 
-    sign_.Prepare(fresh_level, fresh_scale);
-    sign_.Prepare(fresh_level - 1, fresh_scale);
-    sign_.Prepare(fresh_level - 2, fresh_scale);
+    et_pair_sign_.Prepare(et_pair_input_level, fresh_scale);
+    et_topk_sign_.Prepare(fresh_level, fresh_scale);
+    gt_pair_sign_.Prepare(gt_pair_input_level, fresh_scale);
+    gt_indicator_sign_.Prepare(fresh_level - 1, fresh_scale);
     prepared_ = true;
     std::cout << "[Prepare] Routing transforms and keys are ready" << std::endl;
   }
@@ -551,7 +577,7 @@ class RoutingEngine::Impl {
       const std::string same_label =
           "Stage1:comparison_sign[" + std::to_string(left) + "][" +
           std::to_string(left) + "]";
-      Compare(comparisons, diff, same_label);
+      Compare(et_pair_sign_, comparisons, diff, same_label);
       Ct contribution;
       stage1_sum_->Evaluate(context_, contribution, comparisons,
                             interface_.GetEvkMap());
@@ -565,7 +591,7 @@ class RoutingEngine::Impl {
         const std::string pair_label =
             "Stage1:comparison_sign[" + std::to_string(left) + "][" +
             std::to_string(right) + "]";
-        Compare(comparisons, diff, pair_label);
+        Compare(et_pair_sign_, comparisons, diff, pair_label);
 
         stage1_sum_->Evaluate(context_, contribution, comparisons,
                               interface_.GetEvkMap());
@@ -604,7 +630,7 @@ class RoutingEngine::Impl {
       ops_.MultiplyScalarAndRescale(losses[index], 1.0 / max_shift);
       Bootstrap(losses[index]);
 
-      Compare(topk_masks[index], losses[index],
+      Compare(et_topk_sign_, topk_masks[index], losses[index],
               "Stage1:topk_sign[" + std::to_string(index) + "]");
       ApplyStage1RowZeroMask(topk_masks[index], index);
 
@@ -691,13 +717,13 @@ class RoutingEngine::Impl {
               "Stage2:comparison_sign[" + std::to_string(left) + "][" +
               std::to_string(right) + "][" + std::to_string(shift) + "]";
           Ct cmp;
-          Compare(cmp, diff, pair_label);
+          Compare(gt_pair_sign_, cmp, diff, pair_label);
 
           Ct left_contribution;
           stage2_sum_rows_->Evaluate(context_, left_contribution, cmp,
                                      interface_.GetEvkMap());
           ops_.LevelDownInplace(left_contribution,
-                                context_->boot_param_.GetEndLevel() - 7);
+                                gt_pair_accumulation_level_);
           ops_.Accumulate(win_counts[left], initialized[left],
                           std::move(left_contribution));
 
@@ -715,9 +741,8 @@ class RoutingEngine::Impl {
             } else {
               stage2_pair_transpose_sum_[shift]->Evaluate(
                   context_, right_contribution, cmp, interface_.GetEvkMap());
-              ops_.LevelDownInplace(
-                  right_contribution,
-                  context_->boot_param_.GetEndLevel() - 7);
+              ops_.LevelDownInplace(right_contribution,
+                                    gt_pair_accumulation_level_);
             }
             ops_.Accumulate(win_counts[right], initialized[right],
                             std::move(right_contribution));
@@ -754,7 +779,7 @@ class RoutingEngine::Impl {
       ops_.AddScalar(lower_input,
                      0.5 / static_cast<double>(config_.sequence_length));
       Ct lower;
-      Compare(lower, lower_input,
+      Compare(gt_indicator_sign_, lower, lower_input,
               "RankIndicator:lower_sign[" + std::to_string(block) + "]");
       Debug("RankIndicator:lower[" + std::to_string(block) + "]", lower);
 
@@ -763,7 +788,7 @@ class RoutingEngine::Impl {
       ops_.AddScalar(upper_input,
                      -0.5 / static_cast<double>(config_.sequence_length));
       Ct upper;
-      Compare(upper, upper_input,
+      Compare(gt_indicator_sign_, upper, upper_input,
               "RankIndicator:upper_sign[" + std::to_string(block) + "]");
       ops_.Negate(upper);
       ops_.AddScalar(upper, 1.0);
@@ -832,9 +857,9 @@ class RoutingEngine::Impl {
     ops_.Replicate(value, config_.num_slots, 1, config_.Stage2BlockSize());
   }
 
-  void Compare(Ct& result, const Ct& input,
+  void Compare(const CompositeSign& sign, Ct& result, const Ct& input,
                const std::string& debug_prefix) const {
-    sign_.Evaluate(result, input, debug_prefix);
+    sign.Evaluate(result, input, debug_prefix);
     ops_.AddScalar(result, 0.5);
   }
 
@@ -915,9 +940,13 @@ class RoutingEngine::Impl {
   UserInterface<Word>& interface_;
   RoutingConfig config_;
   DebugHandler debug_handler_;
-  CompositeSign sign_;
+  CompositeSign et_pair_sign_;
+  CompositeSign et_topk_sign_;
+  CompositeSign gt_pair_sign_;
+  CompositeSign gt_indicator_sign_;
   utils::CkksOps ops_;
   bool prepared_ = false;
+  int gt_pair_accumulation_level_ = -1;
 
   std::unique_ptr<PreparedTransform> stage1_diff_;
   std::unique_ptr<PreparedTransform> stage1_sum_;

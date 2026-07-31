@@ -8,10 +8,18 @@
 #include <vector>
 
 #include "UserInterface.h"
+#include "composite_sign.h"
 #include "extension/BootContext.h"
 #include "common/word.h"
 
 namespace cheddar::moe {
+
+struct RoutingComparisonConfig {
+  CompositeSignConfig et_pair = CompositeSignConfig::Baseline();
+  CompositeSignConfig et_topk = CompositeSignConfig::Baseline();
+  CompositeSignConfig gt_pair = CompositeSignConfig::Baseline();
+  CompositeSignConfig gt_indicator = CompositeSignConfig::Baseline();
+};
 
 struct RoutingConfig {
   std::size_t sequence_length = 128;
@@ -22,6 +30,7 @@ struct RoutingConfig {
   std::size_t num_slots = 1U << 15;
   std::size_t stage1_rows = 16;
   double norm_range = 0.9;
+  RoutingComparisonConfig comparisons;
 
   std::size_t TopT() const;
   std::size_t PaddedExperts() const;

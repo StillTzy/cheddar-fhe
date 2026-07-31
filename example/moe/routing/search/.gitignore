@@ -1,2 +1,4 @@
 __pycache__/
 *.py[cod]
+real_traces/
+benchmark_manifests/

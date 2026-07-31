@@ -35,6 +35,7 @@ using cheddar::Parameter;
 using cheddar::Plaintext;
 using cheddar::UserInterface;
 using cheddar::moe::RoutingConfig;
+using cheddar::moe::RoutingComparisonConfig;
 using cheddar::moe::RoutingEngine;
 using cheddar::moe::RoutingResult;
 
@@ -84,6 +85,40 @@ CryptoEnvironment LoadEnvironment(const std::string& path) {
       BootParameter(parameters->max_level_, num_cts_levels, num_stc_levels));
   auto interface = std::make_unique<UserInterface<Word>>(context);
   return {std::move(parameters), std::move(context), std::move(interface)};
+}
+
+cheddar::moe::CompositeSignConfig ParseCompositeSignConfig(
+    const nlohmann::json& config) {
+  cheddar::moe::CompositeSignConfig result;
+  result.plain_validation_tolerance =
+      config.value("plain_validation_tolerance", 5e-3);
+  result.bootstrap_after_stages =
+      config.at("bootstrap_after_stages").get<std::vector<std::size_t>>();
+  for (const auto& stage : config.at("stages")) {
+    result.stages.push_back(
+        {stage.at("coefficients").get<std::vector<double>>(),
+         stage.at("depth").get<int>()});
+  }
+  result.Validate();
+  return result;
+}
+
+RoutingComparisonConfig LoadComparisonConfig(const std::string& path) {
+  std::ifstream stream(path);
+  if (!stream) {
+    throw std::runtime_error("Cannot open CMP configuration: " + path);
+  }
+  const nlohmann::json config = nlohmann::json::parse(stream);
+  if (config.at("schema_version").get<int>() != 1) {
+    throw std::invalid_argument("Unsupported CMP configuration schema");
+  }
+  const auto& sites = config.at("sites");
+  RoutingComparisonConfig result;
+  result.et_pair = ParseCompositeSignConfig(sites.at("et_pair"));
+  result.et_topk = ParseCompositeSignConfig(sites.at("et_topk"));
+  result.gt_pair = ParseCompositeSignConfig(sites.at("gt_pair"));
+  result.gt_indicator = ParseCompositeSignConfig(sites.at("gt_indicator"));
+  return result;
 }
 
 std::vector<std::vector<double>> GenerateGateScores(
@@ -455,6 +490,7 @@ int main(int argc, char** argv) {
   try {
     std::string parameter_path =
         std::string(MOE_PARAMETER_DIR) + "/bootparam_40_64bit.json";
+    std::string comparison_config_path;
     std::string debug_directory;
     bool check_layout_only = false;
     std::size_t warmup_runs = 0;
@@ -472,6 +508,8 @@ int main(int argc, char** argv) {
       const std::string argument = argv[index];
       if (argument == "--parameters" && index + 1 < argc) {
         parameter_path = argv[++index];
+      } else if (argument == "--cmp-config" && index + 1 < argc) {
+        comparison_config_path = argv[++index];
       } else if (argument == "--sequence-length" && index + 1 < argc) {
         config.sequence_length =
             parse_positive(argument, argv[++index]);
@@ -494,12 +532,17 @@ int main(int argc, char** argv) {
       } else {
         std::cerr << "Usage: " << argv[0]
                   << " [--parameters FILE] [--sequence-length N]"
+                  << " [--cmp-config FILE]"
                   << " [--num-experts N] [--top-k N] [--capacity-factor N]"
                   << " [--warmup-runs N] [--runs N] [--debug-dir DIR]"
                   << " [--check-layout]"
                   << std::endl;
         return 2;
       }
+    }
+
+    if (!comparison_config_path.empty()) {
+      config.comparisons = LoadComparisonConfig(comparison_config_path);
     }
 
     config.Validate();

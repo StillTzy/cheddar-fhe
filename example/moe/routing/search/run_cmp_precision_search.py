@@ -186,11 +186,23 @@ class Candidate:
         return sum(DEGREE_COST[degree][1] for degree in self.degrees)
 
     @property
+    def bootstrap_after_stages(self) -> tuple[int, ...]:
+        """Greedily partition whole polynomial stages into 8-level segments."""
+        placements: list[int] = []
+        segment_depth = 0
+        for index, degree in enumerate(self.degrees):
+            stage_depth = DEGREE_COST[degree][0]
+            if stage_depth > 8:
+                raise ValueError(f"degree {degree} does not fit a fresh segment")
+            if segment_depth and segment_depth + stage_depth > 8:
+                placements.append(index - 1)
+                segment_depth = 0
+            segment_depth += stage_depth
+        return tuple(placements)
+
+    @property
     def bootstrap_proxy(self) -> int:
-        # The current 13-level baseline is split after depth 8.  Candidates at
-        # or below depth 8 can in principle fit without that refresh; this is a
-        # proxy until a candidate-specific CKKS schedule is compiled.
-        return int(self.depth > 8)
+        return len(self.bootstrap_after_stages)
 
     @property
     def sign_error(self) -> float:
@@ -243,10 +255,18 @@ class RoutingCase:
     capacity: int
     scores: np.ndarray
     trace_path: Path
+    trace_kind: str = "synthetic_mt19937_42"
+    model: str = "unavailable"
+    layer: str = "unavailable"
+    split: str = "unavailable"
 
     @property
     def padded_experts(self) -> int:
         return ((self.experts + 15) // 16) * 16
+
+    @property
+    def group_size(self) -> int:
+        return self.scores.shape[1]
 
 
 _STAGE_CACHE: dict[tuple[int, float, float, int], Stage] = {}
@@ -419,11 +439,17 @@ def generate_candidate(
     )
 
 
-def discover_dp_candidates(grid_size: int) -> list[Candidate]:
+def discover_dp_candidates(
+    grid_size: int,
+    epsilon: float = BASELINE_EPSILON,
+    eta: float = BASELINE_ETA,
+    max_depth: int = 13,
+    max_multiplications: int = 26,
+    max_stages: int = 6,
+) -> list[Candidate]:
     """Forward form of Lee's (depth, multiplication, error) dynamic program."""
     continuation: list[Candidate] = []
     discovered: dict[tuple[int, int], Candidate] = {}
-    max_depth, max_multiplications, max_stages = 13, 26, 6
     dp_degrees = (3, 5, 7, 9, 11, 13, 15, 19, 23, 27, 29, 31)
 
     for stage_count in range(1, max_stages + 1):
@@ -440,7 +466,9 @@ def discover_dp_candidates(grid_size: int) -> list[Candidate]:
                     continue
                 degrees = (prefix.degrees if prefix else ()) + (degree,)
                 try:
-                    candidate = generate_candidate(degrees, grid_size=grid_size)
+                    candidate = generate_candidate(
+                        degrees, epsilon=epsilon, eta=eta, grid_size=grid_size
+                    )
                 except RuntimeError:
                     continue
                 expanded.append(candidate)
@@ -633,9 +661,10 @@ def rank_masks(
     diagnostics: EvaluationDiagnostics | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     ranks = np.arange(case.capacity, dtype=np.float64)[None, :, None]
+    group_size = float(case.group_size)
     with np.errstate(over="ignore", invalid="ignore"):
-        shifted = wins[:, None, :] / 128.0 - (128.0 - ranks) / 128.0
-    half_width = 0.5 / 128.0
+        shifted = wins[:, None, :] / group_size - (group_size - ranks) / group_size
+    half_width = 0.5 / group_size
     lower = indicator_candidate.compare(shifted + half_width, diagnostics)
     upper = 1.0 - indicator_candidate.compare(shifted - half_width, diagnostics)
     with np.errstate(over="ignore", invalid="ignore"):
@@ -751,7 +780,7 @@ def margin_rows(cases: Sequence[RoutingCase]) -> list[dict[str, object]]:
     for case in cases:
         hard_top, _, _ = hard_routing(case)
         et_gaps = []
-        for token in range(128):
+        for token in range(case.group_size):
             ordered = np.sort(case.scores[:, token])[::-1]
             et_gaps.append(ordered[case.top_k - 1] - ordered[case.top_k])
 
@@ -790,17 +819,22 @@ def margin_rows(cases: Sequence[RoutingCase]) -> list[dict[str, object]]:
                 "masked score difference",
             ),
             ("GT_adjacent_selected_rank_gap", adjacent_rank_gaps, "score difference"),
-            ("GT_rank_interval_structural", [0.5 / 128.0], "normalized win count"),
+            (
+                "GT_rank_interval_structural",
+                [0.5 / case.group_size],
+                "normalized win count",
+            ),
         )
         for site, values, units in site_values:
             row: dict[str, object] = {
                 "setting": case.name,
                 "site": site,
                 "units": units,
-                "trace_kind": "synthetic_mt19937_42",
+                "trace_kind": case.trace_kind,
                 "trace_path": str(case.trace_path),
-                "layer": "unavailable",
-                "model": "unavailable",
+                "layer": case.layer,
+                "model": case.model,
+                "split": case.split,
                 "load_min": int(np.min(loads)),
                 "load_median": float(np.median(loads)),
                 "load_max": int(np.max(loads)),
@@ -900,11 +934,10 @@ def candidate_rows(candidates: Sequence[Candidate]) -> list[dict[str, object]]:
                 "ct_ct_multiplications": candidate.multiplications,
                 "rescale_proxy": candidate.depth,
                 "bootstrap_proxy": candidate.bootstrap_proxy,
-                "bootstrap_placement": (
-                    "after_stage_1_before_stage_2"
-                    if candidate.candidate_id == "baseline_current"
-                    else "uncompiled_proxy_one_refresh_if_depth_gt_8"
-                ),
+                "bootstrap_placement": ";".join(
+                    f"after_stage_{index}" for index in candidate.bootstrap_after_stages
+                )
+                or "none",
                 "basis": "per-stage scaled Chebyshev T_j(x/w)",
                 "coefficient_representation": (
                     "canonical minimax sign stages; current-code deployment "
@@ -1007,12 +1040,34 @@ def _pareto(rows: Sequence[dict[str, object]]) -> list[dict[str, object]]:
     return front
 
 
-def cmp_call_counts(case: RoutingCase) -> tuple[int, int, int, int]:
+def routing_packing(case: RoutingCase, num_slots: int = 1 << 15) -> dict[str, int | bool]:
     stage1_ct = case.padded_experts // 16
+    stage2_size = 1
+    while stage2_size * 2 <= num_slots // (stage2_size * 2 * case.experts):
+        stage2_size *= 2
+    stage2_blocks = (case.group_size + stage2_size - 1) // stage2_size
+    stage2_cube_size = case.experts * stage2_size * stage2_size
+    blocks_per_ct = num_slots // stage2_cube_size
+    if blocks_per_ct == 0:
+        raise ValueError(f"E={case.experts} cannot fit one Stage-2 block")
+    stage2_ct = (stage2_blocks + blocks_per_ct - 1) // blocks_per_ct
+    return {
+        "stage1_ciphertexts": stage1_ct,
+        "stage2_block_size": stage2_size,
+        "stage2_blocks": stage2_blocks,
+        "stage2_blocks_per_ciphertext": blocks_per_ct,
+        "stage2_ciphertexts": stage2_ct,
+        "capacity_fits_current_layout": case.capacity <= stage2_size,
+    }
+
+
+def cmp_call_counts(case: RoutingCase) -> tuple[int, int, int, int]:
+    packing = routing_packing(case)
+    stage1_ct = int(packing["stage1_ciphertexts"])
     et_pair = stage1_ct * (stage1_ct + 1) // 2
     et_topk = stage1_ct
-    stage2_ct = 2 if case.experts == 8 else 4
-    shifts = 1 if case.experts == 8 else 2
+    stage2_ct = int(packing["stage2_ciphertexts"])
+    shifts = int(packing["stage2_blocks_per_ciphertext"])
     gt_pair = stage2_ct * (stage2_ct + 1) // 2 * shifts
     gt_indicator = 2 * stage2_ct
     return et_pair, et_topk, gt_pair, gt_indicator
