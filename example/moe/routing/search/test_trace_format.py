@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+import json
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -11,7 +13,7 @@ from trace_format import RoutingTraceBuilder, TraceSample
 
 
 class RoutingTraceBuilderTest(unittest.TestCase):
-    def test_groups_do_not_cross_splits_and_tail_is_discarded(self) -> None:
+    def test_each_sample_gets_an_independent_zero_padded_group(self) -> None:
         builder = RoutingTraceBuilder(group_size=4, layer_count=2, expert_count=3)
         for ordinal, split in enumerate(("calibration", "calibration", "validation")):
             logits = np.full((2, 3, 3), float(ordinal), dtype=np.float32)
@@ -23,10 +25,13 @@ class RoutingTraceBuilderTest(unittest.TestCase):
                 np.arange(3),
             )
         arrays = builder.finish()
-        self.assertEqual(arrays["scores_post_softmax"].shape, (1, 2, 3, 4))
-        self.assertEqual(arrays["split_index"].tolist(), [0])
-        self.assertEqual(arrays["dataset_index"].tolist(), [0])
-        self.assertEqual(arrays["sample_ordinal"].tolist(), [[0, 0, 0, 1]])
+        self.assertEqual(arrays["scores_post_softmax"].shape, (3, 2, 3, 4))
+        self.assertEqual(arrays["split_index"].tolist(), [0, 0, 1])
+        self.assertEqual(arrays["dataset_index"].tolist(), [0, 0, 0])
+        self.assertEqual(
+            arrays["sample_ordinal"].tolist(),
+            [[0, 0, 0, -1], [1, 1, 1, -1], [2, 2, 2, -1]],
+        )
 
     def test_groups_do_not_cross_datasets_within_a_split(self) -> None:
         builder = RoutingTraceBuilder(group_size=4, layer_count=1, expert_count=2)
@@ -42,11 +47,17 @@ class RoutingTraceBuilderTest(unittest.TestCase):
                 np.arange(3),
             )
         arrays = builder.finish()
-        self.assertEqual(arrays["scores_post_softmax"].shape, (2, 1, 2, 4))
+        self.assertEqual(arrays["scores_post_softmax"].shape, (4, 1, 2, 4))
         self.assertEqual(builder.dataset_names, ["dataset_a", "dataset_b"])
-        self.assertEqual(arrays["dataset_index"].tolist(), [0, 1])
+        self.assertEqual(arrays["dataset_index"].tolist(), [0, 0, 1, 1])
         self.assertEqual(
-            arrays["sample_ordinal"].tolist(), [[0, 0, 0, 1], [2, 2, 2, 3]]
+            arrays["sample_ordinal"].tolist(),
+            [
+                [0, 0, 0, -1],
+                [1, 1, 1, -1],
+                [2, 2, 2, -1],
+                [3, 3, 3, -1],
+            ],
         )
 
     def test_incomplete_group_has_explicit_dummy_provenance(self) -> None:
@@ -59,11 +70,32 @@ class RoutingTraceBuilderTest(unittest.TestCase):
             logits,
             np.arange(3),
         )
-        arrays = builder.finish(keep_incomplete=True)
+        arrays = builder.finish()
         self.assertEqual(arrays["split_index"].tolist(), [2])
         self.assertEqual(arrays["valid_mask"].tolist(), [[True, True, True, False]])
         self.assertEqual(arrays["sample_ordinal"].tolist(), [[0, 0, 0, -1]])
         self.assertTrue(np.all(arrays["scores_post_softmax"][0, :, :, 3] == 0.0))
+
+    def test_long_sample_is_split_without_crossing_into_the_next_sample(self) -> None:
+        builder = RoutingTraceBuilder(group_size=4, layer_count=1, expert_count=2)
+        for ordinal, token_count in enumerate((6, 2)):
+            logits = np.full((1, token_count, 2), float(ordinal), dtype=np.float32)
+            scores = np.full_like(logits, 0.5)
+            builder.add(
+                TraceSample(str(ordinal), "fixture", "train", "calibration"),
+                scores,
+                logits,
+                np.arange(token_count),
+            )
+        arrays = builder.finish()
+        self.assertEqual(
+            arrays["sample_ordinal"].tolist(),
+            [
+                [0, 0, 0, 0],
+                [0, 0, -1, -1],
+                [1, 1, -1, -1],
+            ],
+        )
 
 
 class SearchScheduleTest(unittest.TestCase):
@@ -95,6 +127,47 @@ class SearchScheduleTest(unittest.TestCase):
 
 
 class RealMarginTest(unittest.TestCase):
+    def test_real_search_loads_zero_padded_per_sample_trace(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            trace_dir = Path(directory)
+            trace_path = trace_dir / "router_traces.npz"
+            scores = np.zeros((1, 1, 2, 4), dtype=np.float32)
+            scores[0, 0, :, :3] = 0.5
+            np.savez_compressed(
+                trace_path,
+                scores_post_softmax=scores,
+                valid_mask=np.asarray([[True, True, True, False]]),
+                sample_ordinal=np.asarray([[0, 0, 0, -1]], dtype=np.int32),
+                split_index=np.asarray([0], dtype=np.int8),
+                dataset_index=np.asarray([0], dtype=np.int8),
+            )
+            metadata = {
+                "schema_version": 2,
+                "checkpoint_revision": real_search.MODEL_REVISION,
+                "trace_file": trace_path.name,
+                "trace_sha256": real_search._sha256(trace_path),
+                "group_counts": {"calibration": 1, "validation": 0, "test": 0},
+                "num_layers": 1,
+                "num_experts": 2,
+                "group_size": 4,
+                "dataset_names": ["fixture"],
+                "grouping_policy": (
+                    "per-sample independent groups; never cross questions"
+                ),
+                "top_k": 1,
+                "capacity": 2,
+                "model_name": "fixture",
+            }
+            (trace_dir / "metadata.json").write_text(
+                json.dumps(metadata), encoding="ascii"
+            )
+
+            loaded_metadata, arrays = real_search.load_trace(trace_dir)
+            cases = real_search.make_cases(loaded_metadata, arrays, 0, 1, trace_path)
+            self.assertEqual(len(cases), 1)
+            self.assertEqual(cases[0].group_size, 4)
+            self.assertTrue(np.all(cases[0].scores[:, 3] == 0.0))
+
     def test_margin_rows_are_separated_by_dataset_and_layer(self) -> None:
         builder = RoutingTraceBuilder(group_size=4, layer_count=2, expert_count=3)
         for ordinal, dataset in enumerate(("dataset_a", "dataset_b")):
@@ -122,6 +195,30 @@ class RealMarginTest(unittest.TestCase):
         self.assertEqual({row["dataset"] for row in rows}, {"dataset_a", "dataset_b"})
         self.assertEqual({row["layer"] for row in rows}, {0, 1})
         self.assertTrue(all(len(key) == 4 for key in values))
+
+    def test_padding_slots_participate_in_search_statistics(self) -> None:
+        builder = RoutingTraceBuilder(group_size=4, layer_count=1, expert_count=2)
+        logits = np.zeros((1, 3, 2), dtype=np.float32)
+        scores = np.full_like(logits, 0.5)
+        builder.add(
+            TraceSample("sample", "fixture", "train", "calibration"),
+            scores,
+            logits,
+            np.arange(3),
+        )
+        arrays = builder.finish()
+        metadata = {
+            "model_name": "fixture",
+            "checkpoint_revision": real_search.MODEL_REVISION,
+            "dataset_names": builder.dataset_names,
+            "top_k": 1,
+            "capacity": 2,
+            "group_size": 4,
+        }
+        _rows, values = real_search.collect_margins(metadata, arrays)
+        et_gaps = values[(0, 0, 0, "ET_pairwise_topk_boundary_gap")]
+        self.assertEqual(len(et_gaps), 4)
+        self.assertEqual(et_gaps[-1], 0.0)
 
 
 if __name__ == "__main__":

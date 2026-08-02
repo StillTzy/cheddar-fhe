@@ -44,9 +44,16 @@ and it does not edit paper sources.
 
 ## Real Qwen traces
 
-The real-data path freezes the official checkpoint revision and splits complete
-benchmark samples before routing groups are formed. Raw manifests, checkpoints,
-and traces are intentionally ignored by Git.
+The real-data path freezes the official checkpoint revision. Every benchmark
+question is partitioned independently into G-sized routing groups; groups never
+cross question boundaries, and each question's final group is zero-padded to G.
+The CMP search treats those zero slots as ordinary routing entries, matching the
+fixed-size FHE view. `valid_mask` is retained only as trace provenance. Raw
+manifests, checkpoints, and traces are intentionally ignored by Git.
+
+This policy is trace schema 2. Schema-1 traces and their search results used
+cross-question packing and must be regenerated; the search runner rejects them
+instead of silently mixing the two protocols.
 
 Create the manifest from the four datasets named in the paper:
 

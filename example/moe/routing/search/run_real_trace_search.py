@@ -44,6 +44,7 @@ def load_trace(trace_dir: Path) -> tuple[dict[str, object], dict[str, np.ndarray
     required_arrays = (
         "scores_post_softmax",
         "valid_mask",
+        "sample_ordinal",
         "split_index",
         "dataset_index",
     )
@@ -70,8 +71,25 @@ def load_trace(trace_dir: Path) -> tuple[dict[str, object], dict[str, np.ndarray
         arrays["dataset_index"] >= len(dataset_names)
     ):
         raise ValueError("dataset_index contains an out-of-range value")
-    if not np.all(arrays["valid_mask"]):
-        raise ValueError("real search requires complete groups without dummy scores")
+    if metadata.get("grouping_policy") != (
+        "per-sample independent groups; never cross questions"
+    ):
+        raise ValueError("real search requires per-sample routing groups")
+    sample_ordinals = arrays["sample_ordinal"]
+    valid_mask = arrays["valid_mask"]
+    if sample_ordinals.shape != valid_mask.shape or valid_mask.shape != (
+        scores.shape[0],
+        scores.shape[3],
+    ):
+        raise ValueError("trace provenance arrays do not match routing groups")
+    if not np.array_equal(sample_ordinals >= 0, valid_mask):
+        raise ValueError("valid_mask disagrees with sample provenance")
+    for group in sample_ordinals:
+        if len(np.unique(group[group >= 0])) > 1:
+            raise ValueError("routing group crosses a question boundary")
+    for group_index, group_valid in enumerate(valid_mask):
+        if np.any(scores[group_index, :, :, ~group_valid]):
+            raise ValueError("per-sample tail padding must use zero router scores")
     return metadata, arrays
 
 
@@ -317,9 +335,7 @@ def _critical_case_indices(
         for layer in range(scores.shape[1]):
             ordered = np.sort(scores[group, layer], axis=0)[::-1]
             minimum = float(np.min(ordered[top_k - 1] - ordered[top_k]))
-            ranked.append(
-                (minimum, int(dataset_indices[group]), int(group), layer)
-            )
+            ranked.append((minimum, int(dataset_indices[group]), int(group), layer))
     ranked.sort()
     chosen: list[tuple[int, int]] = []
     used_strata: set[tuple[int, int]] = set()
@@ -800,6 +816,7 @@ def main() -> None:
         "limitations": [
             "Costs are packing-aware operation estimates, not measured CKKS latency.",
             "Only stress subsets run full polynomial routing; margin analysis uses all trace groups/layers.",
+            "Zero-padded per-question tail slots participate in search as ordinary routing entries.",
             "Model accuracy is evaluated only after a candidate is frozen on validation.",
         ],
     }

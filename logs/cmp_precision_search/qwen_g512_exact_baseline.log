@@ -1,0 +1,128 @@
+
+=============
+== PyTorch ==
+=============
+
+NVIDIA Release 25.03 (build 148941828)
+PyTorch Version 2.7.0a0+7c8ec84
+Container image Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+Copyright (c) 2014-2024 Facebook Inc.
+Copyright (c) 2011-2014 Idiap Research Institute (Ronan Collobert)
+Copyright (c) 2012-2014 Deepmind Technologies    (Koray Kavukcuoglu)
+Copyright (c) 2011-2012 NEC Laboratories America (Koray Kavukcuoglu)
+Copyright (c) 2011-2013 NYU                      (Clement Farabet)
+Copyright (c) 2006-2010 NEC Laboratories America (Ronan Collobert, Leon Bottou, Iain Melvin, Jason Weston)
+Copyright (c) 2006      Idiap Research Institute (Samy Bengio)
+Copyright (c) 2001-2004 Idiap Research Institute (Ronan Collobert, Samy Bengio, Johnny Mariethoz)
+Copyright (c) 2015      Google Inc.
+Copyright (c) 2015      Yangqing Jia
+Copyright (c) 2013-2016 The Caffe contributors
+All rights reserved.
+
+Various files include modifications (c) NVIDIA CORPORATION & AFFILIATES.  All rights reserved.
+
+GOVERNING TERMS: The software and materials are governed by the NVIDIA Software License Agreement
+(found at https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-software-license-agreement/)
+and the Product-Specific Terms for NVIDIA AI Products
+(found at https://www.nvidia.com/en-us/agreements/enterprise-software/product-specific-terms-for-ai-products/).
+
+NOTE: Mellanox network driver detected, but NVIDIA peer memory driver not
+      detected.  Multi-node communication performance may be reduced.
+
+Loading checkpoint shards:   0%|          | 0/8 [00:00<?, ?it/s]Loading checkpoint shards:  12%|█▎        | 1/8 [00:00<00:01,  5.92it/s]Loading checkpoint shards:  25%|██▌       | 2/8 [00:00<00:01,  4.92it/s]Loading checkpoint shards:  38%|███▊      | 3/8 [00:00<00:01,  4.60it/s]Loading checkpoint shards:  50%|█████     | 4/8 [00:00<00:00,  4.36it/s]Loading checkpoint shards:  62%|██████▎   | 5/8 [00:01<00:00,  4.14it/s]Loading checkpoint shards:  75%|███████▌  | 6/8 [00:01<00:00,  3.98it/s]Loading checkpoint shards:  88%|████████▊ | 7/8 [00:01<00:00,  3.84it/s]Loading checkpoint shards: 100%|██████████| 8/8 [00:01<00:00,  4.73it/s]
+[exact] completed 100/4777
+[exact] completed 200/4777
+[exact] completed 300/4777
+[exact] completed 400/4777
+[exact] completed 500/4777
+[exact] completed 600/4777
+[exact] completed 700/4777
+[exact] completed 800/4777
+[exact] completed 900/4777
+[exact] completed 1000/4777
+[exact] completed 1100/4777
+[exact] completed 1200/4777
+[exact] completed 1300/4777
+[exact] completed 1400/4777
+[exact] completed 1500/4777
+[exact] completed 1600/4777
+[exact] completed 1700/4777
+[exact] completed 1800/4777
+[exact] completed 1900/4777
+[exact] completed 2000/4777
+[exact] completed 2100/4777
+[exact] completed 2200/4777
+[exact] completed 2300/4777
+[exact] completed 2400/4777
+[exact] completed 2500/4777
+[exact] completed 2600/4777
+[exact] completed 2700/4777
+[exact] completed 2800/4777
+[exact] completed 2900/4777
+[exact] completed 3000/4777
+[exact] completed 3100/4777
+[exact] completed 3200/4777
+[exact] completed 3300/4777
+[exact] completed 3400/4777
+[exact] completed 3500/4777
+[exact] completed 3600/4777
+[exact] completed 3700/4777
+[exact] completed 3800/4777
+[exact] completed 3900/4777
+[exact] completed 4000/4777
+[exact] completed 4100/4777
+[exact] completed 4200/4777
+[exact] completed 4300/4777
+[exact] completed 4400/4777
+[exact] completed 4500/4777
+[exact] completed 4600/4777
+[exact] completed 4700/4777
+[exact] completed 4777/4777
+[polynomial:baseline_current] completed 100/4777
+[polynomial:baseline_current] completed 200/4777
+[polynomial:baseline_current] completed 300/4777
+[polynomial:baseline_current] completed 400/4777
+[polynomial:baseline_current] completed 500/4777
+[polynomial:baseline_current] completed 600/4777
+[polynomial:baseline_current] completed 700/4777
+[polynomial:baseline_current] completed 800/4777
+[polynomial:baseline_current] completed 900/4777
+[polynomial:baseline_current] completed 1000/4777
+[polynomial:baseline_current] completed 1100/4777
+[polynomial:baseline_current] completed 1200/4777
+[polynomial:baseline_current] completed 1300/4777
+[polynomial:baseline_current] completed 1400/4777
+[polynomial:baseline_current] completed 1500/4777
+[polynomial:baseline_current] completed 1600/4777
+[polynomial:baseline_current] completed 1700/4777
+[polynomial:baseline_current] completed 1800/4777
+[polynomial:baseline_current] completed 1900/4777
+[polynomial:baseline_current] completed 2000/4777
+[polynomial:baseline_current] completed 2100/4777
+[polynomial:baseline_current] completed 2200/4777
+[polynomial:baseline_current] completed 2300/4777
+[polynomial:baseline_current] completed 2400/4777
+[polynomial:baseline_current] completed 2500/4777
+[polynomial:baseline_current] completed 2600/4777
+[polynomial:baseline_current] completed 2700/4777
+[polynomial:baseline_current] completed 2800/4777
+[polynomial:baseline_current] completed 2900/4777
+[polynomial:baseline_current] completed 3000/4777
+[polynomial:baseline_current] completed 3100/4777
+[polynomial:baseline_current] completed 3200/4777
+[polynomial:baseline_current] completed 3300/4777
+[polynomial:baseline_current] completed 3400/4777
+[polynomial:baseline_current] completed 3500/4777
+[polynomial:baseline_current] completed 3600/4777
+[polynomial:baseline_current] completed 3700/4777
+[polynomial:baseline_current] completed 3800/4777
+[polynomial:baseline_current] completed 3900/4777
+[polynomial:baseline_current] completed 4000/4777
+[polynomial:baseline_current] completed 4100/4777
+[polynomial:baseline_current] completed 4200/4777
+[polynomial:baseline_current] completed 4300/4777
+[polynomial:baseline_current] completed 4400/4777
+[polynomial:baseline_current] completed 4500/4777
+[polynomial:baseline_current] completed 4600/4777
+[polynomial:baseline_current] completed 4700/4777
+[polynomial:baseline_current] completed 4777/4777

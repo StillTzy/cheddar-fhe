@@ -59,6 +59,14 @@ DATASETS: dict[str, tuple[str, str, Callable[[dict[str, Any]], tuple[str, int]]]
     "winogrande": ("allenai/winogrande", "winogrande_xl", _winogrande),
 }
 
+BENCHMARK_EVAL_SPLITS = {
+    "openbookqa": "test",
+    "arc_challenge": "test",
+    # The public test labels are unavailable for PIQA and WinoGrande.
+    "piqa": "validation",
+    "winogrande": "validation",
+}
+
 PIQA_TRAIN_URL = (
     "https://storage.googleapis.com/ai2-mosaic/public/physicaliqa/"
     "physicaliqa-train-dev.zip"
@@ -131,7 +139,7 @@ def _sample_blocks(total: int, count: int, seed: int) -> list[tuple[int, int]]:
 
 
 def _sample_piqa_rows(
-    count: int, seed: int, timeout: float
+    split: str, count: int | None, seed: int, timeout: float
 ) -> list[tuple[int, dict[str, Any]]]:
     with urlopen(PIQA_TRAIN_URL, timeout=timeout) as response:
         archive = response.read()
@@ -141,12 +149,28 @@ def _sample_piqa_rows(
     }
     with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
         prefix = "physicaliqa-train-dev/"
-        input_rows = bundle.read(prefix + "train.jsonl").decode("utf-8").splitlines()
-        labels = bundle.read(prefix + "train-labels.lst").decode("utf-8").splitlines()
+        source_name = {"train": "train", "validation": "dev"}.get(split)
+        if source_name is None:
+            raise ValueError(f"PIQA split {split!r} has no public labels")
+        input_rows = (
+            bundle.read(prefix + f"{source_name}.jsonl")
+            .decode("utf-8")
+            .splitlines()
+        )
+        labels = (
+            bundle.read(prefix + f"{source_name}-labels.lst")
+            .decode("utf-8")
+            .splitlines()
+        )
     if len(input_rows) != len(labels):
         raise RuntimeError("PIQA input and label counts differ")
     result = []
-    for offset, length in _sample_blocks(len(input_rows), count, seed):
+    blocks = (
+        [(0, len(input_rows))]
+        if count is None
+        else _sample_blocks(len(input_rows), count, seed)
+    )
+    for offset, length in blocks:
         for row_index in range(offset, offset + length):
             row = json.loads(input_rows[row_index])
             row["label"] = int(labels[row_index])
@@ -164,8 +188,8 @@ def _sample_rows(
     timeout: float,
 ) -> list[tuple[int, dict[str, Any]]]:
     """Fetch four deterministic blocks spread across the source split."""
-    if repo_id == "ybisk/piqa" and split == "train":
-        return _sample_piqa_rows(count, seed, timeout)
+    if repo_id == "ybisk/piqa":
+        return _sample_piqa_rows(split, count, seed, timeout)
     total = _row_count(repo_id, config, split, timeout)
     result: list[tuple[int, dict[str, Any]]] = []
     for offset, length in _sample_blocks(total, count, seed):
@@ -195,12 +219,53 @@ def _sample_rows(
     return result
 
 
+def _all_rows(
+    repo_id: str,
+    config: str,
+    split: str,
+    seed: int,
+    timeout: float,
+) -> list[tuple[int, dict[str, Any]]]:
+    if repo_id == "ybisk/piqa":
+        return _sample_piqa_rows(split, None, seed, timeout)
+    total = _row_count(repo_id, config, split, timeout)
+    result: list[tuple[int, dict[str, Any]]] = []
+    for page_offset in range(0, total, 100):
+        query = urlencode(
+            {
+                "dataset": repo_id,
+                "config": config,
+                "split": split,
+                "offset": page_offset,
+                "length": min(100, total - page_offset),
+            }
+        )
+        payload = _get_json(
+            f"https://datasets-server.huggingface.co/rows?{query}", timeout
+        )
+        result.extend(
+            (int(item["row_idx"]), item["row"]) for item in payload["rows"]
+        )
+    if [row_index for row_index, _row in result] != list(range(total)):
+        raise RuntimeError(f"full {repo_id}/{config}/{split} row order is incomplete")
+    random.Random(seed).shuffle(result)
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--samples-per-dataset", type=int, default=48)
     parser.add_argument("--seed", type=int, default=20260731)
     parser.add_argument("--source-split", default="train")
+    parser.add_argument(
+        "--full-benchmark-eval",
+        action="store_true",
+        help=(
+            "use every labeled official evaluation example: OpenBookQA/ARC "
+            "test and PIQA/WinoGrande validation"
+        ),
+    )
     parser.add_argument("--api-timeout", type=float, default=60.0)
     args = parser.parse_args()
     if args.samples_per_dataset < 6:
@@ -213,18 +278,32 @@ def main() -> None:
     ):
         revision = _revision(repo_id, args.api_timeout)
         revisions[repo_id] = revision
-        selected = _sample_rows(
-            repo_id,
-            config,
-            args.source_split,
-            args.samples_per_dataset,
-            args.seed + dataset_index,
-            args.api_timeout,
+        source_split = (
+            BENCHMARK_EVAL_SPLITS[name]
+            if args.full_benchmark_eval
+            else args.source_split
         )
+        if args.full_benchmark_eval:
+            selected = _all_rows(
+                repo_id,
+                config,
+                source_split,
+                args.seed + dataset_index,
+                args.api_timeout,
+            )
+        else:
+            selected = _sample_rows(
+                repo_id,
+                config,
+                source_split,
+                args.samples_per_dataset,
+                args.seed + dataset_index,
+                args.api_timeout,
+            )
         for ordinal, (row_index, row) in enumerate(selected):
             prompt, answer_index = formatter(row)
             stable_id = hashlib.sha256(
-                f"{repo_id}:{revision}:{args.source_split}:{row_index}".encode("utf-8")
+                f"{repo_id}:{revision}:{source_split}:{row_index}".encode("utf-8")
             ).hexdigest()[:20]
             records.append(
                 {
@@ -232,9 +311,13 @@ def main() -> None:
                     "dataset": name,
                     "dataset_repo": repo_id,
                     "dataset_revision": revision,
-                    "dataset_split": args.source_split,
+                    "dataset_split": source_split,
                     "dataset_row_index": row_index,
-                    "search_split": _search_split(ordinal, args.samples_per_dataset),
+                    "search_split": (
+                        "benchmark"
+                        if args.full_benchmark_eval
+                        else _search_split(ordinal, args.samples_per_dataset)
+                    ),
                     "prompt": prompt,
                     "answer_index": answer_index,
                 }
@@ -247,12 +330,24 @@ def main() -> None:
     metadata = {
         "schema_version": 1,
         "seed": args.seed,
-        "source_split": args.source_split,
-        "samples_per_dataset": args.samples_per_dataset,
+        "source_split": (
+            BENCHMARK_EVAL_SPLITS if args.full_benchmark_eval else args.source_split
+        ),
+        "samples_per_dataset": (
+            None if args.full_benchmark_eval else args.samples_per_dataset
+        ),
         "dataset_revisions": revisions,
         "source_archives": SOURCE_ARCHIVES,
-        "sampling_policy": "four deterministic contiguous blocks spread across each source split, then shuffled",
-        "split_policy": "per-dataset samples: first 2/3 calibration, remainder split equally validation/test",
+        "sampling_policy": (
+            "all examples from each labeled official evaluation split"
+            if args.full_benchmark_eval
+            else "four deterministic contiguous blocks spread across each source split, then shuffled"
+        ),
+        "split_policy": (
+            "all records are benchmark evaluation records"
+            if args.full_benchmark_eval
+            else "per-dataset samples: first 2/3 calibration, remainder split equally validation/test"
+        ),
         "record_count": len(records),
     }
     args.output.with_suffix(".metadata.json").write_text(

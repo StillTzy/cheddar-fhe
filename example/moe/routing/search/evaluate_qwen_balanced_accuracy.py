@@ -75,12 +75,16 @@ class BalancedRoutingProtocol:
         group_size: int,
         capacity: int,
         expert_count: int,
+        padded_expert_count: int,
         top_k: int,
         candidates: dict[str, CompositePolynomial],
     ) -> None:
+        if padded_expert_count < expert_count:
+            raise ValueError("padded expert count is smaller than the model")
         self.group_size = group_size
         self.capacity = capacity
         self.expert_count = expert_count
+        self.padded_expert_count = padded_expert_count
         self.top_k = top_k
         self.candidates = candidates
         self.mode = "exact"
@@ -111,72 +115,95 @@ class BalancedRoutingProtocol:
         result[..., diagonal, diagonal] = 0.5
         return result
 
-    def _exact_masks(self, scores: torch.Tensor) -> torch.Tensor:
-        token_count = scores.shape[0]
-        top_order = torch.argsort(scores, dim=1, descending=True, stable=True)
+    def _exact_masks(
+        self, scores: torch.Tensor, valid_mask: torch.Tensor
+    ) -> torch.Tensor:
+        group_count = scores.shape[0]
+        top_order = torch.argsort(scores, dim=2, descending=True, stable=True)
         top = torch.zeros_like(scores, dtype=torch.bool)
-        top.scatter_(1, top_order[:, : self.top_k], True)
+        top.scatter_(2, top_order[:, :, : self.top_k], True)
+        top &= valid_mask[:, :, None]
         masks = torch.zeros(
-            (self.expert_count, self.capacity, token_count),
+            (group_count, self.expert_count, self.capacity, self.group_size),
             device=scores.device,
             dtype=torch.float32,
         )
-        for expert in range(self.expert_count):
-            selected = torch.nonzero(top[:, expert], as_tuple=False).flatten()
-            if selected.numel() == 0:
-                continue
-            order = torch.argsort(
-                scores[selected, expert], descending=True, stable=True
-            )
-            retained = selected[order[: self.capacity]]
-            masks[
-                expert, torch.arange(retained.numel(), device=scores.device), retained
-            ] = 1.0
+        for group in range(group_count):
+            for expert in range(self.expert_count):
+                selected = torch.nonzero(
+                    top[group, :, expert], as_tuple=False
+                ).flatten()
+                if selected.numel() == 0:
+                    continue
+                order = torch.argsort(
+                    scores[group, selected, expert], descending=True, stable=True
+                )
+                retained = selected[order[: self.capacity]]
+                masks[
+                    group,
+                    expert,
+                    torch.arange(retained.numel(), device=scores.device),
+                    retained,
+                ] = 1.0
         return masks
 
-    def _polynomial_masks(self, scores: torch.Tensor) -> torch.Tensor:
-        token_count = scores.shape[0]
+    def _polynomial_masks(
+        self, scores: torch.Tensor, valid_mask: torch.Tensor
+    ) -> torch.Tensor:
+        group_count = scores.shape[0]
         padded = torch.zeros(
-            (self.group_size, 64), device=scores.device, dtype=torch.float32
+            (group_count, self.group_size, self.padded_expert_count),
+            device=scores.device,
+            dtype=torch.float32,
         )
-        padded[:token_count, : self.expert_count] = scores
+        padded[:, :, : self.expert_count] = scores
         et_pair = self.candidates["et_pair"]
         et_topk = self.candidates["et_topk"]
         gt_pair = self.candidates["gt_pair"]
         gt_indicator = self.candidates["gt_indicator"]
 
-        differences = padded[:, :, None] - padded[:, None, :]
+        differences = padded[:, :, :, None] - padded[:, :, None, :]
         comparisons = self._complementary(et_pair, differences)
-        losses = torch.sum(1.0 - comparisons, dim=2).transpose(0, 1)
+        losses = torch.sum(1.0 - comparisons, dim=3).transpose(1, 2)
         norm_range = 0.9
-        scale = 2.0 * norm_range / 63.0
-        offset = -norm_range * (1.0 + 1.0 / 63.0)
-        threshold = -norm_range + (self.top_k - 0.5) * 2.0 * norm_range / 63.0
+        expert_denominator = float(self.padded_expert_count - 1)
+        scale = 2.0 * norm_range / expert_denominator
+        offset = -norm_range * (1.0 + 1.0 / expert_denominator)
+        threshold = (
+            -norm_range
+            + (self.top_k - 0.5) * 2.0 * norm_range / expert_denominator
+        )
         max_shift = max(abs(norm_range - threshold), abs(-norm_range - threshold))
         normalized = -(losses * scale + offset - threshold) / max_shift
-        top_masks = et_topk.compare(normalized, self.diagnostics)[: self.expert_count]
-        selected_scores = padded[:, : self.expert_count].transpose(0, 1) * top_masks
-
-        differences = selected_scores[:, :, None] - selected_scores[:, None, :]
-        comparisons = self._complementary(gt_pair, differences)
-        wins = torch.sum(comparisons, dim=2) + 0.5
-        ranks = torch.arange(self.capacity, device=scores.device, dtype=torch.float32)[
-            None, :, None
+        top_masks = et_topk.compare(normalized, self.diagnostics)[
+            :, : self.expert_count
         ]
+        selected_scores = (
+            padded[:, :, : self.expert_count].transpose(1, 2) * top_masks
+        )
+
+        differences = (
+            selected_scores[:, :, :, None] - selected_scores[:, :, None, :]
+        )
+        comparisons = self._complementary(gt_pair, differences)
+        wins = torch.sum(comparisons, dim=3) + 0.5
+        ranks = torch.arange(
+            self.capacity, device=scores.device, dtype=torch.float32
+        )[None, None, :, None]
         shifted = (
-            wins[:, None, :] / self.group_size
+            wins[:, :, None, :] / self.group_size
             - (self.group_size - ranks) / self.group_size
         )
         half_width = 0.5 / self.group_size
         lower = gt_indicator.compare(shifted + half_width, self.diagnostics)
         upper = 1.0 - gt_indicator.compare(shifted - half_width, self.diagnostics)
-        return (lower * upper)[:, :, :token_count]
+        return lower * upper * valid_mask[:, None, None, :]
 
-    def masks(self, scores: torch.Tensor) -> torch.Tensor:
+    def masks(self, scores: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
         if self.mode == "exact":
-            return self._exact_masks(scores)
+            return self._exact_masks(scores, valid_mask)
         if self.mode == "polynomial":
-            return self._polynomial_masks(scores)
+            return self._polynomial_masks(scores, valid_mask)
         raise ValueError(f"unknown routing mode {self.mode}")
 
     def forward_block(
@@ -185,6 +212,9 @@ class BalancedRoutingProtocol:
         batch_size, sequence_length, hidden_dim = hidden_states.shape
         flat = hidden_states.reshape(-1, hidden_dim)
         router_logits = block.gate(flat)
+        router_logits_by_sample = router_logits.reshape(
+            batch_size, sequence_length, self.expert_count
+        )
         if self.active_token_mask is None:
             active_mask = torch.ones(
                 (batch_size, sequence_length),
@@ -199,42 +229,84 @@ class BalancedRoutingProtocol:
                 )
             if active_mask.device != hidden_states.device:
                 active_mask = active_mask.to(hidden_states.device)
-        active_indices = torch.nonzero(
-            active_mask.reshape(-1), as_tuple=False
-        ).flatten()
-        active_hidden = flat[active_indices]
-        scores = torch.softmax(
-            router_logits[active_indices], dim=1, dtype=torch.float32
-        )
-        output = torch.zeros_like(flat)
-        active_output = torch.zeros_like(active_hidden)
-        for begin in range(0, active_hidden.shape[0], self.group_size):
-            end = min(begin + self.group_size, active_hidden.shape[0])
-            group_hidden = active_hidden[begin:end]
-            group_scores = scores[begin:end]
-            masks = self.masks(group_scores)
-            mask_dtype = masks.to(group_hidden.dtype)
-            dispatched = torch.einsum("erg,gd->erd", mask_dtype, group_hidden)
+        group_hidden_rows = []
+        group_score_rows = []
+        group_valid_rows = []
+        destinations: list[tuple[int, torch.Tensor]] = []
+        for batch_index in range(batch_size):
+            positions = torch.nonzero(
+                active_mask[batch_index], as_tuple=False
+            ).flatten()
+            for begin in range(0, positions.numel(), self.group_size):
+                group_positions = positions[begin : begin + self.group_size]
+                token_count = group_positions.numel()
+                group_hidden = torch.zeros(
+                    (self.group_size, hidden_dim),
+                    device=hidden_states.device,
+                    dtype=hidden_states.dtype,
+                )
+                group_scores = torch.zeros(
+                    (self.group_size, self.expert_count),
+                    device=hidden_states.device,
+                    dtype=torch.float32,
+                )
+                group_valid = torch.zeros(
+                    self.group_size, device=hidden_states.device, dtype=torch.bool
+                )
+                group_hidden[:token_count] = hidden_states[
+                    batch_index, group_positions
+                ]
+                group_scores[:token_count] = torch.softmax(
+                    router_logits_by_sample[batch_index, group_positions],
+                    dim=1,
+                    dtype=torch.float32,
+                )
+                group_valid[:token_count] = True
+                group_hidden_rows.append(group_hidden)
+                group_score_rows.append(group_scores)
+                group_valid_rows.append(group_valid)
+                destinations.append((batch_index, group_positions))
+                counter = (
+                    "full_group_execution_count"
+                    if token_count == self.group_size
+                    else "tail_group_execution_count"
+                )
+                self.diagnostics[counter] += 1
+
+        output = torch.zeros_like(hidden_states)
+        if group_hidden_rows:
+            grouped_hidden = torch.stack(group_hidden_rows)
+            grouped_scores = torch.stack(group_score_rows)
+            grouped_valid = torch.stack(group_valid_rows)
+            masks = self.masks(grouped_scores, grouped_valid)
+            mask_dtype = masks.to(grouped_hidden.dtype)
+            dispatched = torch.einsum(
+                "neug,ngd->neud", mask_dtype, grouped_hidden
+            )
             expert_outputs = torch.empty_like(dispatched)
             for expert, expert_layer in enumerate(block.experts):
-                expert_outputs[expert] = expert_layer(dispatched[expert])
-            scored_masks = mask_dtype * group_scores.transpose(0, 1)[:, None, :].to(
-                group_hidden.dtype
+                expert_input = dispatched[:, expert].reshape(-1, hidden_dim)
+                expert_outputs[:, expert] = expert_layer(expert_input).reshape(
+                    dispatched.shape[0], self.capacity, hidden_dim
+                )
+            scored_masks = mask_dtype * grouped_scores.transpose(1, 2)[
+                :, :, None, :
+            ].to(grouped_hidden.dtype)
+            grouped_output = torch.einsum(
+                "neug,neud->ngd", scored_masks, expert_outputs
             )
-            active_output[begin:end] = torch.einsum(
-                "erg,erd->gd", scored_masks, expert_outputs
-            )
-            if end - begin == self.group_size:
-                self.diagnostics["full_group_execution_count"] += 1
-            else:
-                self.diagnostics["tail_group_execution_count"] += 1
+            for group, (batch_index, positions) in enumerate(destinations):
+                output[batch_index, positions] = grouped_output[
+                    group, : positions.numel()
+                ]
 
-        output[active_indices] = active_output
-        self.diagnostics["active_layer_token_count"] += int(active_indices.numel())
+        self.diagnostics["active_layer_token_count"] += int(active_mask.sum().item())
         shared_output = block.shared_expert(flat)
         shared_output = torch.sigmoid(block.shared_expert_gate(flat)) * shared_output
-        output = output + shared_output
-        return output.reshape(batch_size, sequence_length, hidden_dim), router_logits
+        output = output + shared_output.reshape(
+            batch_size, sequence_length, hidden_dim
+        )
+        return output, router_logits
 
 
 def _load_catalog(path: Path) -> dict[str, CompositePolynomial]:
@@ -285,32 +357,26 @@ def _choice_labels(dataset: str) -> list[str]:
 def _evaluate_mode(
     model: torch.nn.Module,
     tokenizer: Any,
-    protocol: BalancedRoutingProtocol,
+    protocol: BalancedRoutingProtocol | None,
     records: Sequence[dict[str, Any]],
-    routing_mode: str,
+    routing_mode: str | None,
     result_label: str,
     device: str,
     max_length: int,
+    batch_size: int,
+    progress_every: int,
 ) -> list[dict[str, Any]]:
-    protocol.mode = routing_mode
-    protocol.reset_diagnostics()
+    if protocol is not None:
+        if routing_mode is None:
+            raise ValueError("balanced evaluation requires a routing mode")
+        protocol.mode = routing_mode
+        protocol.reset_diagnostics()
     predictions: list[dict[str, Any]] = []
     records_by_dataset: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for record in records:
         records_by_dataset[record["dataset"]].append(record)
     completed = 0
     for dataset_records in records_by_dataset.values():
-        encoded = tokenizer(
-            [record["prompt"] for record in dataset_records],
-            return_tensors="pt",
-            padding=True,
-            truncation=True,
-            max_length=max_length,
-            add_special_tokens=True,
-        )
-        encoded = {name: value.to(device) for name, value in encoded.items()}
-        attention_mask = encoded["attention_mask"]
-        protocol.set_active_token_mask(attention_mask)
         labels = _choice_labels(dataset_records[0]["dataset"])
         label_ids = []
         for label in labels:
@@ -320,37 +386,55 @@ def _evaluate_mode(
                     f"choice label {label!r} is not one Qwen token: {tokens}"
                 )
             label_ids.append(tokens[0])
-        with torch.inference_mode():
-            output = model(**encoded, use_cache=False)
-        final_positions = attention_mask.sum(dim=1) - 1
-        for batch_index, record in enumerate(dataset_records):
-            choice_logits = (
-                output.logits[
-                    batch_index, int(final_positions[batch_index].item()), label_ids
-                ]
-                .float()
-                .cpu()
-                .numpy()
+        for begin in range(0, len(dataset_records), batch_size):
+            batch_records = dataset_records[begin : begin + batch_size]
+            encoded = tokenizer(
+                [record["prompt"] for record in batch_records],
+                return_tensors="pt",
+                padding=True,
+                truncation=True,
+                max_length=max_length,
+                add_special_tokens=True,
             )
-            prediction = int(np.argmax(choice_logits))
-            predictions.append(
-                {
-                    "mode": result_label,
-                    "sample_id": record["sample_id"],
-                    "dataset": record["dataset"],
-                    "search_split": record["search_split"],
-                    "answer_index": int(record["answer_index"]),
-                    "prediction": prediction,
-                    "correct": prediction == int(record["answer_index"]),
-                    "choice_logits": choice_logits.tolist(),
-                }
-            )
-            completed += 1
-            print(
-                f"[{result_label} {completed}/{len(records)}] {record['sample_id']} "
-                f"prediction={prediction} answer={record['answer_index']}",
-                flush=True,
-            )
+            encoded = {name: value.to(device) for name, value in encoded.items()}
+            attention_mask = encoded["attention_mask"]
+            if protocol is not None:
+                protocol.set_active_token_mask(attention_mask)
+            with torch.inference_mode():
+                output = model(**encoded, use_cache=False)
+            final_positions = attention_mask.sum(dim=1) - 1
+            for batch_index, record in enumerate(batch_records):
+                choice_logits = (
+                    output.logits[
+                        batch_index,
+                        int(final_positions[batch_index].item()),
+                        label_ids,
+                    ]
+                    .float()
+                    .cpu()
+                    .numpy()
+                )
+                prediction = int(np.argmax(choice_logits))
+                predictions.append(
+                    {
+                        "mode": result_label,
+                        "sample_id": record["sample_id"],
+                        "dataset": record["dataset"],
+                        "search_split": record["search_split"],
+                        "answer_index": int(record["answer_index"]),
+                        "prediction": prediction,
+                        "correct": prediction == int(record["answer_index"]),
+                        "choice_logits": choice_logits.tolist(),
+                    }
+                )
+                completed += 1
+            if completed % progress_every < len(batch_records) or completed == len(
+                records
+            ):
+                print(
+                    f"[{result_label}] completed {completed}/{len(records)}",
+                    flush=True,
+                )
     return predictions
 
 
@@ -393,11 +477,25 @@ def main() -> None:
     parser.add_argument("--catalog", type=Path, required=True)
     parser.add_argument("--allocation", type=Path, action="append", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--split", choices=("validation", "test"), default="validation")
+    parser.add_argument(
+        "--split", choices=("validation", "test", "benchmark"), default="validation"
+    )
     parser.add_argument("--allow-held-out-test", action="store_true")
+    parser.add_argument(
+        "--mode",
+        action="append",
+        choices=("native", "exact", "polynomial"),
+        help="evaluation mode; defaults to exact and polynomial",
+    )
+    parser.add_argument("--dataset", action="append")
     parser.add_argument("--limit", type=int)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--max-length", type=int, default=512)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--progress-every", type=int, default=50)
+    parser.add_argument("--group-size", type=int, default=128)
+    parser.add_argument("--padded-experts", type=int, default=64)
+    parser.add_argument("--capacity", type=int, default=17)
     parser.add_argument("--seed", type=int, default=20260731)
     args = parser.parse_args()
     if args.revision != MODEL_REVISION:
@@ -406,11 +504,21 @@ def main() -> None:
         raise ValueError(
             "held-out test requires --allow-held-out-test after allocation freeze"
         )
+    if args.batch_size < 1 or args.progress_every < 1:
+        raise ValueError("batch size and progress interval must be positive")
+    modes = args.mode or ["exact", "polynomial"]
+    if len(set(modes)) != len(modes):
+        raise ValueError("evaluation modes must be unique")
 
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     records = _manifest(args.manifest, args.split, args.limit)
+    if args.dataset:
+        requested_datasets = set(args.dataset)
+        records = [row for row in records if row["dataset"] in requested_datasets]
+        if not records:
+            raise ValueError("dataset filter removed every manifest record")
     tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
     tokenizer.padding_side = "right"
     if tokenizer.pad_token_id is None:
@@ -429,54 +537,78 @@ def main() -> None:
         low_cpu_mem_usage=True,
     ).to(args.device)
     model.eval()
-    protocol = BalancedRoutingProtocol(
-        group_size=128,
-        capacity=17,
-        expert_count=model.config.num_experts,
-        top_k=model.config.num_experts_per_tok,
-        candidates=allocations[0][2],
-    )
-    for layer in model.model.layers:
-        block = layer.mlp
-
-        def balanced_forward(
-            bound_block: torch.nn.Module, hidden_states: torch.Tensor
-        ) -> tuple[torch.Tensor, torch.Tensor]:
-            return protocol.forward_block(bound_block, hidden_states)
-
-        block.forward = types.MethodType(balanced_forward, block)
-
     predictions = []
     diagnostics = {}
-    predictions.extend(
-        _evaluate_mode(
-            model,
-            tokenizer,
-            protocol,
-            records,
-            "exact",
-            "exact",
-            args.device,
-            args.max_length,
-        )
-    )
-    diagnostics["exact"] = dict(protocol.diagnostics)
-    for label, _path, allocation in allocations:
-        result_label = f"polynomial:{label}"
-        protocol.candidates = allocation
+    if "native" in modes:
         predictions.extend(
             _evaluate_mode(
                 model,
                 tokenizer,
-                protocol,
+                None,
                 records,
-                "polynomial",
-                result_label,
+                None,
+                "native",
                 args.device,
                 args.max_length,
+                args.batch_size,
+                args.progress_every,
             )
         )
-        diagnostics[result_label] = dict(protocol.diagnostics)
+
+    if any(mode in modes for mode in ("exact", "polynomial")):
+        protocol = BalancedRoutingProtocol(
+            group_size=args.group_size,
+            capacity=args.capacity,
+            expert_count=model.config.num_experts,
+            padded_expert_count=args.padded_experts,
+            top_k=model.config.num_experts_per_tok,
+            candidates=allocations[0][2],
+        )
+        for layer in model.model.layers:
+            block = layer.mlp
+
+            def balanced_forward(
+                bound_block: torch.nn.Module, hidden_states: torch.Tensor
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                return protocol.forward_block(bound_block, hidden_states)
+
+            block.forward = types.MethodType(balanced_forward, block)
+
+        if "exact" in modes:
+            predictions.extend(
+                _evaluate_mode(
+                    model,
+                    tokenizer,
+                    protocol,
+                    records,
+                    "exact",
+                    "exact",
+                    args.device,
+                    args.max_length,
+                    args.batch_size,
+                    args.progress_every,
+                )
+            )
+            diagnostics["exact"] = dict(protocol.diagnostics)
+        if "polynomial" in modes:
+            for label, _path, allocation in allocations:
+                result_label = f"polynomial:{label}"
+                protocol.candidates = allocation
+                predictions.extend(
+                    _evaluate_mode(
+                        model,
+                        tokenizer,
+                        protocol,
+                        records,
+                        "polynomial",
+                        result_label,
+                        args.device,
+                        args.max_length,
+                        args.batch_size,
+                        args.progress_every,
+                    )
+                )
+                diagnostics[result_label] = dict(protocol.diagnostics)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     with (args.output_dir / "predictions.jsonl").open("w", encoding="ascii") as stream:
@@ -490,6 +622,9 @@ def main() -> None:
         polynomial = {
             row["sample_id"]: row for row in predictions if row["mode"] == result_label
         }
+        if not exact or not polynomial:
+            continue
+        common_ids = sorted(set(exact) & set(polynomial))
         comparison_results[result_label] = {
             "allocation": str(path.resolve()),
             "exact_prediction_agreement": float(
@@ -497,7 +632,7 @@ def main() -> None:
                     [
                         exact[sample_id]["prediction"]
                         == polynomial[sample_id]["prediction"]
-                        for sample_id in exact
+                        for sample_id in common_ids
                     ]
                 )
             ),
@@ -513,7 +648,7 @@ def main() -> None:
                                 ** 2
                             )
                         )
-                        for sample_id in exact
+                        for sample_id in common_ids
                     ]
                 )
             ),
@@ -522,10 +657,17 @@ def main() -> None:
         "model_revision": args.revision,
         "split": args.split,
         "sample_count": len(records),
+        "datasets": sorted({row["dataset"] for row in records}),
         "routing_group_policy": (
-            "within each dataset, concatenate attention-mask-valid tokens in "
-            "manifest order into groups of 128 at every MoE layer"
+            "each sample is partitioned independently into groups; each final "
+            f"group is zero-padded to G={args.group_size} and never crosses samples"
         ),
+        "routing_configuration": {
+            "model_experts": int(model.config.num_experts),
+            "padded_experts": args.padded_experts,
+            "top_k": int(model.config.num_experts_per_tok),
+            "capacity": args.capacity,
+        },
         "allocation_comparisons": comparison_results,
         "routing_diagnostics": diagnostics,
     }

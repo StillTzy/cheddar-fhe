@@ -82,7 +82,11 @@ def main() -> None:
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--group-size", type=int, default=128)
     parser.add_argument("--max-length", type=int, default=512)
-    parser.add_argument("--keep-incomplete-groups", action="store_true")
+    parser.add_argument(
+        "--keep-incomplete-groups",
+        action="store_true",
+        help="deprecated compatibility flag; per-sample tail groups are always retained",
+    )
     parser.add_argument("--seed", type=int, default=20260731)
     args = parser.parse_args()
 
@@ -204,7 +208,7 @@ def main() -> None:
         for handle in handles:
             handle.remove()
 
-    arrays = builder.finish(keep_incomplete=args.keep_incomplete_groups)
+    arrays = builder.finish()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     trace_path = args.output_dir / "router_traces.npz"
     np.savez_compressed(trace_path, **arrays)
@@ -252,9 +256,12 @@ def main() -> None:
         ),
         "tie_breaking": "stable lower expert/token index",
         "extraction_dtype": "float32 after bf16 model gate matmul",
-        "incomplete_group_policy": "zero padded and retained"
-        if args.keep_incomplete_groups
-        else "discarded",
+        "grouping_policy": "per-sample independent groups; never cross questions",
+        "incomplete_group_policy": "each sample tail is zero padded and retained",
+        "padding_search_policy": (
+            "valid_mask records provenance; CMP search treats zero-padded slots "
+            "as ordinary routing entries"
+        ),
         "dataset_names": builder.dataset_names,
         "group_counts": group_counts,
         "dataset_group_counts": dataset_group_counts,
