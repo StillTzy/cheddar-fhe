@@ -79,4 +79,17 @@ class RoutingEngine {
   std::unique_ptr<Impl> impl_;
 };
 
+// Canonical method name. The original Routing* names remain compatibility
+// aliases for existing dispatch, combine, softmax, and artifact drivers.
+using ComparisonReuseRoutingComparisonConfig = RoutingComparisonConfig;
+using ComparisonReuseRoutingConfig = RoutingConfig;
+using ComparisonReuseRoutingResult = RoutingResult;
+using ComparisonReuseRoutingDebugHandler = DebugHandler;
+using ComparisonReuseRoutingEngine = RoutingEngine;
+
+inline void ValidateComparisonReuseRoutingLayout(
+    const ComparisonReuseRoutingConfig& config) {
+  ValidateRoutingLayout(config);
+}
+
 }  // namespace cheddar::moe

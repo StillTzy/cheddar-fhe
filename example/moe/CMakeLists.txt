@@ -15,10 +15,41 @@ set(MOE_EXPERT_SOURCES
   expert/swiglu.cpp
 )
 
+# Compatibility target for the original artifact executable name.
 add_executable(routing_matrix
   ${MOE_COMMON_SOURCES}
   ${MOE_ROUTING_SOURCES}
   routing/routing_matrix.cpp
+)
+
+# Canonical name for the cube-encoding comparison-reuse implementation.
+add_executable(routing_comparison_reuse
+  ${MOE_COMMON_SOURCES}
+  ${MOE_ROUTING_SOURCES}
+  routing/routing_matrix.cpp
+)
+
+add_executable(routing_bitonic
+  ${MOE_COMMON_SOURCES}
+  routing/composite_sign.cpp
+  routing/routing_bitonic.cpp
+  routing/routing_bitonic_matrix.cpp
+)
+
+add_executable(routing_ranking_independent
+  ${MOE_COMMON_SOURCES}
+  routing/composite_sign.cpp
+  routing/routing_naiveblocked.cpp
+  routing/routing_naiveblocked_matrix.cpp
+)
+
+# Compatibility executable for the source-library name.  The canonical
+# method name in Cheddar is ranking-independent.
+add_executable(routing_naiveblocked
+  ${MOE_COMMON_SOURCES}
+  routing/composite_sign.cpp
+  routing/routing_naiveblocked.cpp
+  routing/routing_naiveblocked_matrix.cpp
 )
 
 add_executable(softmax_matrix
@@ -60,7 +91,17 @@ add_executable(combine_matrix
   combine/combine_matrix.cpp
 )
 
-foreach(target routing_matrix softmax_matrix expert_matrix expert_pipeline_matrix dispatch_matrix combine_matrix)
+foreach(target
+    routing_matrix
+    routing_comparison_reuse
+    routing_bitonic
+    routing_ranking_independent
+    routing_naiveblocked
+    softmax_matrix
+    expert_matrix
+    expert_pipeline_matrix
+    dispatch_matrix
+    combine_matrix)
   target_include_directories(${target} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
   )

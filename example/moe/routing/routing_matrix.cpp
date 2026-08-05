@@ -546,7 +546,7 @@ int main(int argc, char** argv) {
     }
 
     config.Validate();
-    std::cout << "Cheddar MoE routing_matrix: sequence_length="
+    std::cout << "Cheddar MoE comparison-reuse routing: sequence_length="
               << config.sequence_length << ", experts=" << config.num_experts
               << ", top_k=" << config.top_k << ", top_t=" << config.TopT()
               << std::endl;
@@ -560,7 +560,8 @@ int main(int argc, char** argv) {
 
     if (check_layout_only) {
       cheddar::moe::ValidateRoutingLayout(config);
-      std::cout << "routing_matrix plaintext layout check: PASS" << std::endl;
+      std::cout << "comparison-reuse routing plaintext layout check: PASS"
+                << std::endl;
       return 0;
     }
 
@@ -644,7 +645,8 @@ int main(int argc, char** argv) {
                ? 0
                : 1;
   } catch (const std::exception& error) {
-    std::cerr << "routing_matrix failed: " << error.what() << std::endl;
+    std::cerr << "routing_comparison_reuse failed: " << error.what()
+              << std::endl;
     return 1;
   }
 }
