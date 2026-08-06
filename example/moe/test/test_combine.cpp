@@ -21,10 +21,11 @@
 #include <string>
 #include <vector>
 
-#include "combine.h"
-#include "combine_ccmm.h"
-#include "combine_dense.h"
-#include "combine_naive.h"
+#include "combine/combine.h"
+#include "combine/combine_ccmm.h"
+#include "combine/combine_dense.h"
+#include "combine/combine_naive.h"
+#include "common/layout.h"
 #include "extension/BootParameter.h"
 #include "routing/routing.h"
 
@@ -35,6 +36,19 @@ using Complex = cheddar::Complex;
 using Ct = cheddar::Ciphertext<Word>;
 using Config = cheddar::moe::CombineConfig;
 using Assignment = std::vector<std::vector<int>>;
+
+std::size_t ActiveExperts(const Config& config) {
+  return config.num_experts_model == 0 ? config.num_experts
+                                       : config.num_experts_model;
+}
+
+std::size_t ActiveTopK(const Config& config) {
+  return config.top_k_model == 0 ? config.top_k : config.top_k_model;
+}
+
+std::size_t ActiveTopT(const Config& config) {
+  return config.top_t_model == 0 ? config.top_t : config.top_t_model;
+}
 
 struct Environment {
   std::unique_ptr<cheddar::Parameter<Word>> parameter;
@@ -347,11 +361,13 @@ Assignment MakeStressAssignment(const Config& config) {
   std::mt19937 generator(42);
   Assignment assignment(config.num_experts,
                         std::vector<int>(config.top_t, -1));
-  for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+  const std::size_t active_top_t = ActiveTopT(config);
+  for (std::size_t expert = 0; expert < ActiveExperts(config); ++expert) {
     std::vector<int> tokens(config.sequence_length);
     std::iota(tokens.begin(), tokens.end(), 0);
     std::shuffle(tokens.begin(), tokens.end(), generator);
-    const std::size_t used = config.top_t - (expert % 3);
+    const std::size_t used =
+        active_top_t > expert % 3 ? active_top_t - (expert % 3) : 0;
     for (std::size_t rank = 0; rank < used; ++rank) {
       assignment[expert][rank] = tokens[rank];
     }
@@ -442,9 +458,10 @@ std::size_t SparseValueIndex(const Config& config, std::size_t expert,
 
 std::vector<double> MakeStressSparseValues(const Config& config) {
   std::vector<double> values(config.num_experts * config.top_t *
-                             config.hidden_size);
-  for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
-    for (std::size_t rank = 0; rank < config.top_t; ++rank) {
+                                 config.hidden_size,
+                             0.0);
+  for (std::size_t expert = 0; expert < ActiveExperts(config); ++expert) {
+    for (std::size_t rank = 0; rank < ActiveTopT(config); ++rank) {
       for (std::size_t dim = 0; dim < config.hidden_size; ++dim) {
         values[SparseValueIndex(config, expert, rank, dim)] =
             StressSparseExpertValue(expert, rank, dim);
@@ -464,21 +481,21 @@ std::vector<std::vector<double>> MakeOriginalSelectedScores(
   std::vector<std::vector<double>> selected(
       config.num_experts,
       std::vector<double>(config.sequence_length, 0.0));
-  for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+  for (std::size_t expert = 0; expert < ActiveExperts(config); ++expert) {
     for (std::size_t token = 0; token < config.sequence_length; ++token) {
       gate_scores[expert][token] = distribution(generator);
     }
   }
   for (std::size_t token = 0; token < config.sequence_length; ++token) {
-    std::vector<std::pair<double, std::size_t>> ranked(config.num_experts);
-    for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+    std::vector<std::pair<double, std::size_t>> ranked(ActiveExperts(config));
+    for (std::size_t expert = 0; expert < ActiveExperts(config); ++expert) {
       ranked[expert] = {gate_scores[expert][token], expert};
     }
-    std::partial_sort(ranked.begin(), ranked.begin() + config.top_k,
+    std::partial_sort(ranked.begin(), ranked.begin() + ActiveTopK(config),
                       ranked.end(), [](const auto& left, const auto& right) {
                         return left.first > right.first;
                       });
-    for (std::size_t rank = 0; rank < config.top_k; ++rank) {
+    for (std::size_t rank = 0; rank < ActiveTopK(config); ++rank) {
       selected[ranked[rank].second][token] = ranked[rank].first;
     }
   }
@@ -510,12 +527,12 @@ StandaloneInput MakeStandaloneInput(const Config& config,
   std::mt19937 generator(42);
   input.assignment.assign(config.num_experts,
                           std::vector<int>(config.top_t, -1));
-  for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+  for (std::size_t expert = 0; expert < ActiveExperts(config); ++expert) {
     std::vector<int> tokens(config.sequence_length);
     std::iota(tokens.begin(), tokens.end(), 0);
     std::shuffle(tokens.begin(), tokens.end(), generator);
     const std::size_t assignable =
-        std::min(config.top_t, config.sequence_length);
+        std::min(ActiveTopT(config), config.sequence_length);
     for (std::size_t rank = 0; rank < assignable; ++rank) {
       input.assignment[expert][rank] = tokens[rank];
     }
@@ -543,10 +560,11 @@ StandaloneInput MakeStandaloneInput(const Config& config,
   }
 
   std::uniform_real_distribution<double> value_distribution(-1.0, 1.0);
-  input.sparse_values.resize(config.num_experts * config.top_t *
-                             config.hidden_size);
-  for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
-    for (std::size_t rank = 0; rank < config.top_t; ++rank) {
+  input.sparse_values.assign(config.num_experts * config.top_t *
+                                 config.hidden_size,
+                             0.0);
+  for (std::size_t expert = 0; expert < ActiveExperts(config); ++expert) {
+    for (std::size_t rank = 0; rank < ActiveTopT(config); ++rank) {
       for (std::size_t dim = 0; dim < config.hidden_size; ++dim) {
         input.sparse_values[SparseValueIndex(config, expert, rank, dim)] =
             value_distribution(generator);
@@ -584,8 +602,9 @@ std::vector<std::vector<double>> MakeExactSelectedScores(
       config.num_experts,
       std::vector<double>(config.sequence_length, 0.0));
   for (std::size_t token = 0; token < config.sequence_length; ++token) {
-    for (std::size_t rank = 0; rank < config.top_k; ++rank) {
-      const std::size_t expert = (token * 5 + rank * 7) % config.num_experts;
+    for (std::size_t rank = 0; rank < ActiveTopK(config); ++rank) {
+      const std::size_t expert =
+          (token * 5 + rank * 7) % ActiveExperts(config);
       selected[expert][token] =
           0.2 + 0.6 * static_cast<double>(1 + ((expert + token) % 31)) / 32.0;
     }
@@ -599,15 +618,16 @@ std::vector<std::vector<Complex>> PackStage1(
   std::vector<std::vector<Complex>> packed(
       config.num_stage1_cts,
       std::vector<Complex>(config.num_slots, Complex{0.0, 0.0}));
-  for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
-    const std::size_t logical_block = expert / config.stage1_rows;
+  const std::size_t stage1_block_size = config.Stage1BlockSize();
+  for (std::size_t expert = 0; expert < ActiveExperts(config); ++expert) {
+    const std::size_t logical_block = expert / stage1_block_size;
     const std::size_t ct = logical_block / config.stage1_blocks_per_ct;
     const std::size_t local_block =
         logical_block % config.stage1_blocks_per_ct;
-    const std::size_t local_expert = expert % config.stage1_rows;
+    const std::size_t local_expert = expert % stage1_block_size;
     for (std::size_t token = 0; token < config.sequence_length; ++token) {
       const std::size_t slot = local_block * config.Stage1BlockSlots() +
-                               local_expert * config.stage1_rows *
+                               local_expert * stage1_block_size *
                                    config.sequence_length +
                                token;
       packed[ct][slot] = selected[expert][token];
@@ -770,11 +790,12 @@ LogicalOutput DecodeOutput(const Environment& env, const Config& config,
       throw std::runtime_error("Naive output ciphertext count mismatch");
     }
     const std::size_t tokens_per_ct = config.NaiveTokensPerCiphertext();
+    const std::size_t hidden_stride = config.SequentialHiddenStride();
     for (std::size_t token = 0; token < config.sequence_length; ++token) {
       const std::size_t ct = token / tokens_per_ct;
       const std::size_t local_token = token % tokens_per_ct;
       for (std::size_t dim = 0; dim < config.hidden_size; ++dim) {
-        const std::size_t slot = local_token * config.hidden_size + dim;
+        const std::size_t slot = local_token * hidden_stride + dim;
         result.values[token * config.hidden_size + dim] =
             decoded[ct][slot].real();
         used[ct][slot] = 1;
@@ -889,20 +910,22 @@ std::pair<std::vector<double>, double> DecodeSelectedBoundary(
   for (const auto& score : selected_scores) decoded.push_back(Decrypt(env, score));
   std::vector<double> result(config.num_experts * config.sequence_length, 0.0);
   double padding_max = 0.0;
-  const std::size_t padded_experts = config.num_stage1_blocks * config.stage1_rows;
+  const std::size_t stage1_block_size = config.Stage1BlockSize();
+  const std::size_t padded_experts =
+      config.num_stage1_blocks * stage1_block_size;
   for (std::size_t expert = 0; expert < padded_experts; ++expert) {
-    const std::size_t logical_block = expert / config.stage1_rows;
+    const std::size_t logical_block = expert / stage1_block_size;
     const std::size_t ct = logical_block / config.stage1_blocks_per_ct;
     const std::size_t local_block =
         logical_block % config.stage1_blocks_per_ct;
-    const std::size_t local_expert = expert % config.stage1_rows;
+    const std::size_t local_expert = expert % stage1_block_size;
     for (std::size_t token = 0; token < config.sequence_length; ++token) {
       const std::size_t slot = local_block * config.Stage1BlockSlots() +
-                               local_expert * config.stage1_rows *
+                               local_expert * stage1_block_size *
                                    config.sequence_length +
                                token;
       const double value = decoded[ct][slot].real();
-      if (expert < config.num_experts) {
+      if (expert < ActiveExperts(config)) {
         result[expert * config.sequence_length + token] = value;
       } else {
         padding_max = std::max(padding_max, std::abs(value));
@@ -916,7 +939,7 @@ std::vector<double> SelectedBoundaryReference(
     const Config& config,
     const std::vector<std::vector<double>>& selected_scores) {
   std::vector<double> result(config.num_experts * config.sequence_length, 0.0);
-  for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+  for (std::size_t expert = 0; expert < ActiveExperts(config); ++expert) {
     for (std::size_t token = 0; token < config.sequence_length; ++token) {
       result[expert * config.sequence_length + token] =
           selected_scores[expert][token];
@@ -999,7 +1022,7 @@ std::vector<std::vector<double>> GenerateGateScores(const Config& config) {
   std::vector<std::vector<double>> scores(
       config.num_experts,
       std::vector<double>(config.sequence_length, 0.0));
-  for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+  for (std::size_t expert = 0; expert < ActiveExperts(config); ++expert) {
     for (std::size_t token = 0; token < config.sequence_length; ++token) {
       scores[expert][token] =
           distribution(generator) +
@@ -1030,17 +1053,17 @@ RoutingPlainResult PlainRouting(const Config& config,
       std::vector<std::uint8_t>(config.sequence_length, 0));
   for (std::size_t token = 0; token < config.sequence_length; ++token) {
     std::vector<std::pair<double, std::size_t>> candidates;
-    for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+    for (std::size_t expert = 0; expert < ActiveExperts(config); ++expert) {
       candidates.emplace_back(scores[expert][token], expert);
     }
     std::sort(candidates.begin(), candidates.end(), std::greater<>());
-    for (std::size_t rank = 0; rank < config.top_k; ++rank) {
+    for (std::size_t rank = 0; rank < ActiveTopK(config); ++rank) {
       const std::size_t expert = candidates[rank].second;
       topk[expert][token] = 1;
       result.selected_scores[expert][token] = scores[expert][token];
     }
   }
-  for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+  for (std::size_t expert = 0; expert < ActiveExperts(config); ++expert) {
     std::vector<std::pair<double, std::size_t>> candidates;
     for (std::size_t token = 0; token < config.sequence_length; ++token) {
       if (topk[expert][token]) {
@@ -1048,7 +1071,8 @@ RoutingPlainResult PlainRouting(const Config& config,
       }
     }
     std::sort(candidates.begin(), candidates.end(), std::greater<>());
-    const std::size_t selected = std::min(config.top_t, candidates.size());
+    const std::size_t selected =
+        std::min(ActiveTopT(config), candidates.size());
     for (std::size_t rank = 0; rank < selected; ++rank) {
       result.assignment[expert][rank] = candidates[rank].second;
       result.sparse_weights[expert][rank] = candidates[rank].first;
@@ -1061,11 +1085,13 @@ cheddar::moe::RoutingConfig RoutingConfigFrom(const Config& config) {
   cheddar::moe::RoutingConfig routing;
   routing.sequence_length = config.sequence_length;
   routing.num_experts = config.num_experts;
-  routing.top_k = config.top_k;
+  routing.semantic_num_experts = ActiveExperts(config);
+  routing.top_k = ActiveTopK(config);
+  routing.top_t_override = ActiveTopT(config);
   routing.capacity_factor_numerator = config.capacity_factor_numerator;
   routing.capacity_factor_denominator = config.capacity_factor_denominator;
   routing.num_slots = config.num_slots;
-  routing.stage1_rows = config.stage1_rows;
+  routing.stage1_rows = 0;
   routing.Validate();
   return routing;
 }
@@ -1120,8 +1146,9 @@ Options Parse(int argc, char** argv) {
     else if (argument == "--top-k")
       options.config.top_k = std::stoull(next(index));
     else if (argument == "--capacity-factor") {
-      options.config.capacity_factor_numerator = std::stoull(next(index));
-      options.config.capacity_factor_denominator = 1;
+      const auto factor = cheddar::moe::ParseCapacityFactor(next(index));
+      options.config.capacity_factor_numerator = factor.numerator;
+      options.config.capacity_factor_denominator = factor.denominator;
     } else {
       throw std::invalid_argument("Unknown option: " + argument);
     }
@@ -1137,6 +1164,21 @@ Options Parse(int argc, char** argv) {
   if (options.exact_score_level < 3) {
     throw std::invalid_argument("--exact-score-level must be at least 3");
   }
+  const auto plan = cheddar::moe::PlanMoeLayout(
+      {.sequence_length = options.config.sequence_length,
+       .num_experts = options.config.num_experts,
+       .top_k = options.config.top_k,
+       .hidden_size = options.config.hidden_size,
+       .capacity_factor = {options.config.capacity_factor_numerator,
+                           options.config.capacity_factor_denominator}},
+      cheddar::moe::MoePaddingPolicy::kDispatchCombine);
+  options.config.num_experts_model = plan.num_experts_model;
+  options.config.top_k_model = plan.top_k_model;
+  options.config.top_t_model = plan.top_t_model;
+  options.config.hidden_size_model = plan.hidden_size_model;
+  options.config.num_experts = plan.num_experts_layout;
+  options.config.top_k = plan.top_k_layout;
+  options.config.top_t_override = plan.top_t_layout;
   options.config.Init();
   return options;
 }
@@ -1164,15 +1206,6 @@ void ValidateLayouts(const Config& config) {
   if (mask_nonzero != assignment_nonempty) {
     throw std::logic_error("Scored-mask packed support mismatch");
   }
-  if (config.num_experts == 64 && config.mask_blocks_per_ct != 2) {
-    throw std::logic_error("E64 must pack two Stage-2 cubes per CT");
-  }
-  if (config.num_experts == 64 && config.num_stage1_cts != 4) {
-    throw std::logic_error("E64 must expose four Stage-1 ciphertexts");
-  }
-  if (config.num_experts == 8 && config.num_stage1_cts != 1) {
-    throw std::logic_error("E8 must expose one padded Stage-1 ciphertext");
-  }
 }
 
 }  // namespace
@@ -1182,10 +1215,18 @@ int main(int argc, char** argv) {
     const Options options = Parse(argc, argv);
     const Config& config = options.config;
     ValidateLayouts(config);
-    std::cout << "Cheddar Combine: T=" << config.sequence_length
-              << " E=" << config.num_experts << " K=" << config.top_k
-              << " H=" << config.hidden_size << " TopT=" << config.top_t
+    std::cout << "Cheddar Combine: G_model=" << config.sequence_length
+              << " E_model=" << config.num_experts_model
+              << " E_layout=" << config.num_experts
+              << " K_model=" << config.top_k_model
+              << " K_layout=" << config.top_k
+              << " U_model=" << config.top_t_model
+              << " U_layout=" << config.top_t
+              << " D_model=" << config.hidden_size_model
+              << " D_layout=" << config.hidden_size
+              << " D_naive_stride=" << config.SequentialHiddenStride()
               << " block=" << config.block_size
+              << " rank_blocks=" << config.num_r_blocks
               << " scored_mask_cts=" << config.num_mask_cts
               << " stage1_cts=" << config.num_stage1_cts << std::endl;
     if (options.check_layout) {
@@ -1470,7 +1511,7 @@ int main(int argc, char** argv) {
     PrintRequests("routing_plus_combine_union", total_union);
     return all_passed ? 0 : 1;
   } catch (const std::exception& error) {
-    std::cerr << "combine_matrix failed: " << error.what() << std::endl;
+    std::cerr << "test_combine failed: " << error.what() << std::endl;
     return 1;
   }
 }

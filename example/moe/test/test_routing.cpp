@@ -21,7 +21,8 @@
 #include "UserInterface.h"
 #include "extension/BootContext.h"
 #include "extension/BootParameter.h"
-#include "routing.h"
+#include "common/layout.h"
+#include "routing/routing.h"
 
 namespace {
 
@@ -122,13 +123,33 @@ RoutingComparisonConfig LoadComparisonConfig(const std::string& path) {
 }
 
 std::vector<std::vector<double>> GenerateGateScores(
-    const RoutingConfig& config) {
-  std::mt19937 generator(42);
-  std::uniform_real_distribution<double> distribution(0.0, 1.0);
+    const RoutingConfig& config, bool separated_scores) {
   std::vector<std::vector<double>> scores(
       config.num_experts,
       std::vector<double>(config.sequence_length, 0.0));
-  for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+  if (separated_scores) {
+    for (std::size_t token = 0; token < config.sequence_length; ++token) {
+      for (std::size_t expert = 0; expert < config.SemanticExperts(); ++expert) {
+        scores[expert][token] = 0.05;
+      }
+      const std::size_t first =
+          (token * config.top_k) % config.SemanticExperts();
+      const std::size_t token_denominator =
+          std::max<std::size_t>(1, config.sequence_length - 1);
+      const double selected_score =
+          0.70 + 0.25 * static_cast<double>(token) /
+                     static_cast<double>(token_denominator);
+      for (std::size_t offset = 0; offset < config.top_k; ++offset) {
+        scores[(first + offset) % config.SemanticExperts()][token] =
+            selected_score;
+      }
+    }
+    return scores;
+  }
+
+  std::mt19937 generator(42);
+  std::uniform_real_distribution<double> distribution(0.0, 1.0);
+  for (std::size_t expert = 0; expert < config.SemanticExperts(); ++expert) {
     for (std::size_t token = 0; token < config.sequence_length; ++token) {
       const double unique_offset =
           static_cast<double>(expert * config.sequence_length + token) * 1e-9;
@@ -145,11 +166,17 @@ std::vector<std::vector<Complex>> PackStage1(
       config.NumStage1Ciphertexts(),
       std::vector<Complex>(config.num_slots, Complex{0.0, 0.0}));
   for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
-    const std::size_t ciphertext = expert / config.stage1_rows;
-    const std::size_t local_expert = expert % config.stage1_rows;
+    const std::size_t logical_block = expert / config.Stage1BlockSize();
+    const std::size_t ciphertext =
+        logical_block / config.Stage1BlocksPerCiphertext();
+    const std::size_t local_block =
+        logical_block % config.Stage1BlocksPerCiphertext();
+    const std::size_t local_expert = expert % config.Stage1BlockSize();
     for (std::size_t token = 0; token < config.sequence_length; ++token) {
       const std::size_t index =
-          local_expert * config.stage1_rows * config.sequence_length + token;
+          local_block * config.Stage1BlockSlots() +
+          local_expert * config.Stage1BlockSize() * config.sequence_length +
+          token;
       packed[ciphertext][index] = scores[expert][token];
     }
   }
@@ -164,7 +191,7 @@ std::vector<std::vector<bool>> PlainRoutingReference(
       std::vector<bool>(config.sequence_length, false));
   for (std::size_t token = 0; token < config.sequence_length; ++token) {
     std::vector<std::pair<double, std::size_t>> candidates;
-    for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+    for (std::size_t expert = 0; expert < config.SemanticExperts(); ++expert) {
       candidates.emplace_back(scores[expert][token], expert);
     }
     std::sort(candidates.begin(), candidates.end(), std::greater<>());
@@ -176,7 +203,7 @@ std::vector<std::vector<bool>> PlainRoutingReference(
   std::vector<std::vector<bool>> result(
       config.num_experts,
       std::vector<bool>(config.sequence_length, false));
-  for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+  for (std::size_t expert = 0; expert < config.SemanticExperts(); ++expert) {
     std::vector<std::pair<double, std::size_t>> candidates;
     for (std::size_t token = 0; token < config.sequence_length; ++token) {
       if (topk[expert][token]) {
@@ -272,9 +299,10 @@ void ExportCiphertext(const CryptoEnvironment& environment,
   if (!csv) throw std::runtime_error("Cannot create debug CSV: " + path.string());
 
   const bool stage1 = label.rfind("Stage1:", 0) == 0;
-  const std::size_t layers = stage1 ? config.stage1_rows : config.num_experts;
+  const std::size_t layers =
+      stage1 ? config.Stage1BlockSize() : config.num_experts;
   const std::size_t rows =
-      stage1 ? config.stage1_rows : config.Stage2BlockSize();
+      stage1 ? config.Stage1BlockSize() : config.Stage2BlockSize();
   const std::size_t columns =
       stage1 ? config.sequence_length : config.Stage2BlockSize();
   const std::size_t cube_size = layers * rows * columns;
@@ -285,12 +313,13 @@ void ExportCiphertext(const CryptoEnvironment& environment,
       << environment.parameters->NPToLevel(ciphertext.GetNP()) << '\n';
   csv << "# scale," << ciphertext.GetScale() << '\n';
   csv << "# cube_dims," << layers << ',' << rows << ',' << columns << '\n';
-  csv << "slot,cube,layer,row,col,value\n";
+  csv << "slot,cube,layer,row,col,value,imaginary\n";
   for (std::size_t slot = 0; slot < values.size(); ++slot) {
     const std::size_t local = slot % cube_size;
     csv << slot << ',' << slot / cube_size << ','
         << local / (rows * columns) << ',' << (local / columns) % rows
-        << ',' << local % columns << ',' << values[slot].real() << '\n';
+        << ',' << local % columns << ',' << values[slot].real() << ','
+        << values[slot].imag() << '\n';
   }
   std::cout << "[Debug] " << label << " -> " << path.string() << std::endl;
 }
@@ -302,8 +331,10 @@ bool Verify(const CryptoEnvironment& environment, const RoutingConfig& config,
             const std::vector<Ciphertext<Word>>& scored_masks,
             const std::vector<Ciphertext<Word>>& stage1_selected_scores,
             const std::string& debug_directory) {
-  if (rank_masks.size() != config.NumStage2Ciphertexts() ||
-      scored_masks.size() != config.NumStage2Ciphertexts() ||
+  const std::size_t expected_mask_count =
+      config.NumStage2Ciphertexts() * config.NumRankBlocks();
+  if (rank_masks.size() != expected_mask_count ||
+      scored_masks.size() != expected_mask_count ||
       stage1_selected_scores.size() != config.NumStage1Ciphertexts()) {
     std::cerr << "Unexpected mask counts: rank=" << rank_masks.size()
               << ", scored=" << scored_masks.size()
@@ -333,7 +364,7 @@ bool Verify(const CryptoEnvironment& environment, const RoutingConfig& config,
       std::vector<bool>(config.sequence_length, false));
   for (std::size_t token = 0; token < config.sequence_length; ++token) {
     std::vector<std::pair<double, std::size_t>> candidates;
-    for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+    for (std::size_t expert = 0; expert < config.SemanticExperts(); ++expert) {
       candidates.emplace_back(scores[expert][token], expert);
     }
     std::sort(candidates.begin(), candidates.end(), std::greater<>());
@@ -346,13 +377,19 @@ bool Verify(const CryptoEnvironment& environment, const RoutingConfig& config,
   double selected_max_error = 0.0;
   double selected_padding_max_abs = 0.0;
   for (std::size_t expert = 0; expert < config.PaddedExperts(); ++expert) {
-    const std::size_t ciphertext = expert / config.stage1_rows;
-    const std::size_t local_expert = expert % config.stage1_rows;
+    const std::size_t logical_block = expert / config.Stage1BlockSize();
+    const std::size_t ciphertext =
+        logical_block / config.Stage1BlocksPerCiphertext();
+    const std::size_t local_block =
+        logical_block % config.Stage1BlocksPerCiphertext();
+    const std::size_t local_expert = expert % config.Stage1BlockSize();
     for (std::size_t token = 0; token < config.sequence_length; ++token) {
       const std::size_t slot =
-          local_expert * config.stage1_rows * config.sequence_length + token;
+          local_block * config.Stage1BlockSlots() +
+          local_expert * config.Stage1BlockSize() * config.sequence_length +
+          token;
       const double actual = decoded_selected[ciphertext][slot].real();
-      if (expert >= config.num_experts) {
+      if (expert >= config.SemanticExperts()) {
         selected_padding_max_abs =
             std::max(selected_padding_max_abs, std::abs(actual));
         continue;
@@ -377,11 +414,50 @@ bool Verify(const CryptoEnvironment& environment, const RoutingConfig& config,
   double max_error = 0.0;
   double scored_squared_error = 0.0;
   double scored_max_error = 0.0;
+  double rank_padding_max_abs = 0.0;
+  double scored_padding_max_abs = 0.0;
   const std::size_t block_size = config.Stage2BlockSize();
   const std::size_t blocks_per_ciphertext =
       config.Stage2BlocksPerCiphertext();
   const std::size_t cube_size =
       config.num_experts * block_size * block_size;
+
+  for (std::size_t ciphertext = 0;
+       ciphertext < config.NumStage2Ciphertexts(); ++ciphertext) {
+    for (std::size_t rank_block = 0;
+         rank_block < config.NumRankBlocks(); ++rank_block) {
+      const std::size_t output =
+          ciphertext * config.NumRankBlocks() + rank_block;
+      for (std::size_t slot = 0; slot < config.num_slots; ++slot) {
+        const std::size_t local_block = slot / cube_size;
+        const std::size_t within_cube = slot % cube_size;
+        const std::size_t expert =
+            within_cube / (block_size * block_size);
+        const std::size_t within_expert =
+            within_cube % (block_size * block_size);
+        const std::size_t local_rank = within_expert / block_size;
+        const std::size_t local_token = within_expert % block_size;
+        const std::size_t global_block =
+            ciphertext * blocks_per_ciphertext + local_block;
+        const std::size_t global_token =
+            global_block * block_size + local_token;
+        const std::size_t global_rank =
+            rank_block * block_size + local_rank;
+        const bool active =
+            local_block < config.Stage2LogicalBlockCount(ciphertext) &&
+            expert < config.SemanticExperts() &&
+            global_token < config.sequence_length &&
+            global_rank < config.TopT();
+        if (active) continue;
+        rank_padding_max_abs =
+            std::max(rank_padding_max_abs,
+                     std::abs(decoded_rank[output][slot].real()));
+        scored_padding_max_abs =
+            std::max(scored_padding_max_abs,
+                     std::abs(decoded_scored[output][slot].real()));
+      }
+    }
+  }
   std::ofstream combined_csv;
   if (!debug_directory.empty()) {
     const auto path = std::filesystem::path(debug_directory) /
@@ -406,12 +482,16 @@ bool Verify(const CryptoEnvironment& environment, const RoutingConfig& config,
       double largest_row = -std::numeric_limits<double>::infinity();
       double second_largest_row = -std::numeric_limits<double>::infinity();
       for (std::size_t rank = 0; rank < config.TopT(); ++rank) {
+        const std::size_t rank_block = rank / block_size;
+        const std::size_t local_rank = rank % block_size;
+        const std::size_t output =
+            ciphertext * config.NumRankBlocks() + rank_block;
         const std::size_t index =
             local_block * cube_size + expert * block_size * block_size +
-            rank * block_size + local_token;
-        const double value = decoded_rank[ciphertext][index].real();
+            local_rank * block_size + local_token;
+        const double value = decoded_rank[output][index].real();
         combined += value;
-        combined_score += decoded_scored[ciphertext][index].real();
+        combined_score += decoded_scored[output][index].real();
         if (value > 0.5) ++dominant_rows;
         if (value > largest_row) {
           second_largest_row = largest_row;
@@ -471,7 +551,10 @@ bool Verify(const CryptoEnvironment& environment, const RoutingConfig& config,
             << ", max_abs_error=" << max_error << std::endl;
   std::cout << "[Verification] scored_support_mismatch="
             << scored_support_mismatch << ", scored_RMSE=" << scored_rmse
-            << ", scored_max_abs_error=" << scored_max_error << std::endl;
+            << ", scored_max_abs_error=" << scored_max_error
+            << ", rank_padding_max_abs=" << rank_padding_max_abs
+            << ", scored_padding_max_abs=" << scored_padding_max_abs
+            << std::endl;
   std::cout << "[Verification] selected_support_mismatch="
             << selected_support_mismatch
             << ", selected_weighted_RMSE=" << selected_rmse
@@ -481,7 +564,8 @@ bool Verify(const CryptoEnvironment& environment, const RoutingConfig& config,
   return false_positive == 0 && false_negative == 0 &&
          dominant_row_violations == 0 && scored_support_mismatch == 0 &&
          selected_support_mismatch == 0 && selected_max_error < 8e-2 &&
-         selected_padding_max_abs < 8e-2;
+         selected_padding_max_abs < 8e-2 && rank_padding_max_abs < 8e-2 &&
+         scored_padding_max_abs < 8e-2;
 }
 
 }  // namespace
@@ -492,7 +576,9 @@ int main(int argc, char** argv) {
         std::string(MOE_PARAMETER_DIR) + "/bootparam_40_64bit.json";
     std::string comparison_config_path;
     std::string debug_directory;
+    std::string debug_filter;
     bool check_layout_only = false;
+    bool separated_scores = false;
     std::size_t warmup_runs = 0;
     std::size_t benchmark_runs = 1;
     RoutingConfig config;
@@ -518,23 +604,32 @@ int main(int argc, char** argv) {
       } else if (argument == "--top-k" && index + 1 < argc) {
         config.top_k = parse_positive(argument, argv[++index]);
       } else if (argument == "--capacity-factor" && index + 1 < argc) {
-        config.capacity_factor_numerator =
-            parse_positive(argument, argv[++index]);
-        config.capacity_factor_denominator = 1;
+        const auto factor =
+            cheddar::moe::ParseCapacityFactor(argv[++index]);
+        config.capacity_factor_numerator = factor.numerator;
+        config.capacity_factor_denominator = factor.denominator;
       } else if (argument == "--warmup-runs" && index + 1 < argc) {
         warmup_runs = parse_positive(argument, argv[++index]);
       } else if (argument == "--runs" && index + 1 < argc) {
         benchmark_runs = parse_positive(argument, argv[++index]);
       } else if (argument == "--debug-dir" && index + 1 < argc) {
         debug_directory = argv[++index];
+      } else if (argument == "--debug-filter" && index + 1 < argc) {
+        debug_filter = argv[++index];
       } else if (argument == "--check-layout") {
         check_layout_only = true;
+      } else if (argument == "--separated-scores") {
+        separated_scores = true;
+      } else if (argument == "--random-scores") {
+        separated_scores = false;
       } else {
         std::cerr << "Usage: " << argv[0]
                   << " [--parameters FILE] [--sequence-length N]"
                   << " [--cmp-config FILE]"
                   << " [--num-experts N] [--top-k N] [--capacity-factor N]"
                   << " [--warmup-runs N] [--runs N] [--debug-dir DIR]"
+                  << " [--debug-filter SUBSTRING]"
+                  << " [--separated-scores|--random-scores]"
                   << " [--check-layout]"
                   << std::endl;
         return 2;
@@ -545,17 +640,36 @@ int main(int argc, char** argv) {
       config.comparisons = LoadComparisonConfig(comparison_config_path);
     }
 
+    const std::size_t model_experts = config.num_experts;
+    const auto layout = cheddar::moe::PlanMoeLayout(
+        {.sequence_length = config.sequence_length,
+         .num_experts = model_experts,
+         .top_k = config.top_k,
+         .capacity_factor = {config.capacity_factor_numerator,
+                             config.capacity_factor_denominator}},
+        cheddar::moe::MoePaddingPolicy::kRouting);
+    config.semantic_num_experts = model_experts;
+    config.num_experts = layout.num_experts_layout;
+    config.top_t_override = layout.top_t_model;
     config.Validate();
     std::cout << "Cheddar MoE comparison-reuse routing: sequence_length="
-              << config.sequence_length << ", experts=" << config.num_experts
-              << ", top_k=" << config.top_k << ", top_t=" << config.TopT()
+              << config.sequence_length
+              << ", experts_model=" << config.SemanticExperts()
+              << ", experts_layout=" << config.num_experts
+              << ", top_k_model=" << config.top_k
+              << ", top_t_model=" << config.TopT()
+              << ", scores="
+              << (separated_scores ? "separated" : "random_mt19937_42")
               << std::endl;
-    std::cout << "Routing layout: stage1_block=" << config.stage1_rows
+    std::cout << "Routing layout: stage1_block=" << config.Stage1BlockSize()
+              << ", stage1_blocks_per_ct="
+              << config.Stage1BlocksPerCiphertext()
               << ", stage1_cts=" << config.NumStage1Ciphertexts()
               << ", stage2_block=" << config.Stage2BlockSize()
               << ", stage2_blocks_per_ct="
               << config.Stage2BlocksPerCiphertext()
               << ", stage2_cts=" << config.NumStage2Ciphertexts()
+              << ", rank_blocks=" << config.NumRankBlocks()
               << std::endl;
 
     if (check_layout_only) {
@@ -566,7 +680,7 @@ int main(int argc, char** argv) {
     }
 
     CryptoEnvironment environment = LoadEnvironment(parameter_path);
-    const auto gate_scores = GenerateGateScores(config);
+    const auto gate_scores = GenerateGateScores(config, separated_scores);
     const auto expected = PlainRoutingReference(config, gate_scores);
     if (!debug_directory.empty()) {
       PrepareDebugDirectory(debug_directory);
@@ -583,7 +697,9 @@ int main(int argc, char** argv) {
     std::size_t debug_counter = 0;
     auto debug_handler = [&](const std::string& label,
                              const Ciphertext<Word>& ciphertext) {
-      if (!debug_directory.empty()) {
+      if (!debug_directory.empty() &&
+          (debug_filter.empty() ||
+           label.find(debug_filter) != std::string::npos)) {
         ExportCiphertext(environment, config, debug_directory, debug_counter,
                          label, ciphertext);
       }
@@ -645,7 +761,7 @@ int main(int argc, char** argv) {
                ? 0
                : 1;
   } catch (const std::exception& error) {
-    std::cerr << "routing_comparison_reuse failed: " << error.what()
+    std::cerr << "test_routing failed: " << error.what()
               << std::endl;
     return 1;
   }

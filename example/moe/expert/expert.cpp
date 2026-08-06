@@ -90,7 +90,8 @@ std::size_t ExpertConfig::OutputCiphertexts() const {
 
 void ExpertConfig::Validate() const {
   if (input_dim == 0 || hidden_dim == 0 || output_dim == 0 ||
-      batch_size == 0 || num_slots == 0 || polynomial_degree <= 0) {
+      batch_size == 0 || num_slots == 0 || polynomial_degree <= 0 ||
+      !std::isfinite(activation_range) || activation_range <= 1.0) {
     throw std::invalid_argument("Expert dimensions must be positive");
   }
   if ((num_slots & (num_slots - 1)) != 0 || num_slots % batch_size != 0 ||
@@ -136,6 +137,19 @@ LinearWeights GenerateLinearWeights(std::size_t output_dim,
     }
   }
   return weights;
+}
+
+void ScaleLinearWeights(LinearWeights& weights, double factor) {
+  if (!std::isfinite(factor)) {
+    throw std::invalid_argument("Expert weight scale must be finite");
+  }
+  for (auto& output : weights) {
+    for (auto& block : output) {
+      for (auto& row : block) {
+        for (double& value : row) value *= factor;
+      }
+    }
+  }
 }
 
 std::vector<std::vector<Complex>> GenerateExpertInputs(
@@ -246,27 +260,38 @@ class StreamingLinear::Impl {
       : context(std::move(context)),
         interface(interface),
         config(std::move(config)),
-        input_dim(input_dim),
-        output_dim(output_dim),
-        weights(std::move(weights)),
+       input_dim(input_dim),
+       output_dim(output_dim),
         input_level(input_level) {
     this->config.Validate();
     if (input_level < 1 ||
-        this->weights.size() != this->config.CiphertextsFor(output_dim)) {
+        weights.size() != this->config.CiphertextsFor(output_dim)) {
       throw std::invalid_argument("Invalid streaming linear configuration");
     }
-    for (const auto& output : this->weights) {
+    for (const auto& output : weights) {
       if (output.size() != this->config.CiphertextsFor(input_dim)) {
         throw std::invalid_argument("Streaming linear block count mismatch");
+      }
+    }
+    transforms.resize(weights.size());
+    for (std::size_t output = 0; output < weights.size(); ++output) {
+      transforms[output].reserve(weights[output].size());
+      for (std::size_t input = 0; input < weights[output].size(); ++input) {
+        transforms[output].push_back(
+            std::make_unique<utils::PreparedTransform>(
+                this->context,
+                BuildBlockMatrix(config, weights[output][input]),
+                input_level));
       }
     }
   }
 
   void AddRequiredRotations(EvkRequest& request) const {
-    auto transform = std::make_unique<utils::PreparedTransform>(
-        context, BuildBlockMatrix(config, weights.front().front()), input_level);
-    transform->AddRequiredRotations(request);
-    cudaDeviceSynchronize();
+    for (const auto& output : transforms) {
+      for (const auto& transform : output) {
+        transform->AddRequiredRotations(request);
+      }
+    }
   }
 
   std::vector<Ct> Evaluate(const std::vector<Ct>& inputs,
@@ -285,28 +310,17 @@ class StreamingLinear::Impl {
     std::vector<Ct> outputs(config.CiphertextsFor(output_dim));
     for (std::size_t output = 0; output < outputs.size(); ++output) {
       cudaDeviceSynchronize();
-      auto start = Clock::now();
-      std::vector<std::unique_ptr<utils::PreparedTransform>> transforms;
-      transforms.reserve(inputs.size());
-      for (std::size_t input = 0; input < inputs.size(); ++input) {
-        transforms.push_back(std::make_unique<utils::PreparedTransform>(
-            context, BuildBlockMatrix(config, weights[output][input]),
-            input_level));
-      }
-      timing.prepare_ms += Milliseconds(start);
-
-      start = Clock::now();
+      const auto start = Clock::now();
       std::uint8_t initialized = 0;
       utils::CkksOps ops(context, interface);
       for (std::size_t input = 0; input < inputs.size(); ++input) {
         Ct contribution;
-        transforms[input]->Evaluate(context, contribution, inputs[input],
-                                    interface.GetEvkMap());
+        transforms[output][input]->Evaluate(
+            context, contribution, inputs[input], interface.GetEvkMap());
         ops.Accumulate(outputs[output], initialized, std::move(contribution));
         ++timing.pcmms;
       }
       timing.evaluate_ms += Milliseconds(start);
-      transforms.clear();
     }
     return outputs;
   }
@@ -316,8 +330,9 @@ class StreamingLinear::Impl {
   ExpertConfig config;
   std::size_t input_dim;
   std::size_t output_dim;
-  LinearWeights weights;
   int input_level;
+  std::vector<std::vector<std::unique_ptr<utils::PreparedTransform>>>
+      transforms;
 };
 
 StreamingLinear::StreamingLinear(std::shared_ptr<BootContext<Word>> context,

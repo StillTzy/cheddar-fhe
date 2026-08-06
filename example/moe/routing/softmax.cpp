@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -80,8 +81,8 @@ SumRange EstimateRawPhase1Sum(const SoftmaxConfig& config) {
   const double variance_y =
       (exp_sigma_sq - 1.0) *
       std::exp(2.0 * mean_ln + sigma_ln * sigma_ln);
-  const double expected_sum = config.num_experts * expected_y;
-  const double variance_sum = config.num_experts * variance_y;
+  const double expected_sum = config.SemanticExperts() * expected_y;
+  const double variance_sum = config.SemanticExperts() * variance_y;
   const double sigma_sum_sq =
       std::log(variance_sum / (expected_sum * expected_sum) + 1.0);
   const double mean_sum = std::log(expected_sum) - sigma_sum_sq / 2.0;
@@ -105,12 +106,20 @@ std::size_t SoftmaxConfig::GroupStride() const {
   return num_slots / num_experts;
 }
 
+std::size_t SoftmaxConfig::SemanticExperts() const {
+  return semantic_num_experts == 0 ? num_experts : semantic_num_experts;
+}
+
 void SoftmaxConfig::Validate() const {
   if (num_experts < 2 || (num_experts & (num_experts - 1)) != 0) {
     throw std::invalid_argument("Softmax num_experts must be a power of two");
   }
   if (num_slots == 0 || num_slots % num_experts != 0) {
     throw std::invalid_argument("Softmax slots must be divisible by experts");
+  }
+  if (SemanticExperts() == 0 || SemanticExperts() > num_experts) {
+    throw std::invalid_argument(
+        "Softmax semantic experts must fit the physical expert layout");
   }
   if (exp_degree != 15) {
     throw std::invalid_argument("The HE_EXP1 port requires degree 15");
@@ -168,7 +177,8 @@ class GroupedSoftmax::Impl {
     input_level = level;
     input_scale = scale;
     context->PrepareEvalMod();
-    context->PrepareEvalSpecialFFT(static_cast<int>(config.num_slots));
+    context->PrepareEvalSpecialFFT(
+        static_cast<int>(config.num_slots), BootVariant::kImaginaryRemoving);
 
     const int polynomial_level = input_level - 1;
     const auto coefficients = ChebyshevCoefficients(
@@ -178,22 +188,52 @@ class GroupedSoftmax::Impl {
                                            input_scale, input_scale, true);
     exp->Compile(context);
 
-    const int phase1_z_level = input_level - 1 - 4 - 1;
+    context->encoder_.EncodeConstant(
+        preprocess_scale_, input_level,
+        context->param_.GetRescalePrimeProd(input_level),
+        1.0 / config.input_scale_divisor);
+
+    const int active_mask_levels =
+        config.SemanticExperts() == config.num_experts ? 0 : 1;
+    const int phase1_unmasked_z_level = input_level - 1 - 4 - 1;
+    if (active_mask_levels != 0) {
+      std::vector<Complex> mask(config.num_slots, Complex{0.0, 0.0});
+      for (std::size_t expert = 0; expert < config.SemanticExperts(); ++expert) {
+        const std::size_t first = expert * config.GroupStride();
+        std::fill_n(mask.begin() + first, config.GroupStride(),
+                    Complex{1.0, 0.0});
+      }
+      context->encoder_.Encode(
+          active_expert_mask_, phase1_unmasked_z_level,
+          context->param_.GetRescalePrimeProd(phase1_unmasked_z_level), mask);
+    }
+    const int phase1_z_level = phase1_unmasked_z_level - active_mask_levels;
     const SumRange raw = EstimateRawPhase1Sum(config);
     const double c0_squared = c0 * c0;
     const SumRange phase1_range{
         std::max(raw.lo * c0_squared * 0.5, 1e-4),
         raw.hi * c0_squared * 1.25,
     };
-    const int phase1_inverse_level =
-        SimulateInverseOutputLevel(phase1_z_level, phase1_range);
+    const double phase1_z_scale =
+        input_scale * input_scale /
+        context->param_.GetRescalePrimeProd(phase1_unmasked_z_level + 1);
+    phase1_inverse_ =
+        PrepareInverse(phase1_z_level, phase1_z_scale, phase1_range);
+    const int phase1_inverse_level = phase1_inverse_.output_level;
     const int phase1_output_level =
         std::min(phase1_z_level, phase1_inverse_level) - 1;
+    const double phase1_output_scale =
+        phase1_z_scale * phase1_inverse_.output_scale /
+        context->param_.GetRescalePrimeProd(phase1_output_level + 1);
     const int phase2_z_level = phase1_output_level - 1;
+    const double phase2_z_scale =
+        phase1_output_scale * phase1_output_scale /
+        context->param_.GetRescalePrimeProd(phase1_output_level);
     const SumRange phase2_range{
-        0.8 / static_cast<double>(config.num_experts), 1.2};
-    const int phase2_inverse_level =
-        SimulateInverseOutputLevel(phase2_z_level, phase2_range);
+        0.8 / static_cast<double>(config.SemanticExperts()), 1.2};
+    phase2_inverse_ =
+        PrepareInverse(phase2_z_level, phase2_z_scale, phase2_range);
+    const int phase2_inverse_level = phase2_inverse_.output_level;
     output_level = std::min(phase2_z_level, phase2_inverse_level) - 1;
     if (output_level < 1) {
       throw std::invalid_argument("HE_EXP1 schedule leaves no cube-transform level");
@@ -225,27 +265,22 @@ class GroupedSoftmax::Impl {
     auto start = Clock::now();
     Ct scaled;
     context->Copy(scaled, input);
-    ops.MultiplyScalarAndRescale(scaled, 1.0 / config.input_scale_divisor);
+    ops.MultiplyScalarAndRescale(scaled, preprocess_scale_);
     result.timing.preprocess_ms += Milliseconds(start);
 
     start = Clock::now();
     Ct z;
     exp->Evaluate(context, z, scaled, interface.GetMultiplicationKey());
     z = Multiply(z, z, result.timing);
+    ApplyActiveExpertMask(z);
     result.timing.exp_ms += Milliseconds(start);
 
     start = Clock::now();
     Ct sum = Reduce(z, result.timing);
     result.timing.reduce_ms += Milliseconds(start);
 
-    const SumRange raw = EstimateRawPhase1Sum(config);
-    const double c0_squared = c0 * c0;
-    const SumRange phase1_range{
-        std::max(raw.lo * c0_squared * 0.5, 1e-4),
-        raw.hi * c0_squared * 1.25,
-    };
     start = Clock::now();
-    Ct inverse = Inverse(sum, phase1_range, result.timing);
+    Ct inverse = Inverse(sum, phase1_inverse_, result.timing);
     result.timing.inverse_ms += Milliseconds(start);
 
     start = Clock::now();
@@ -260,10 +295,8 @@ class GroupedSoftmax::Impl {
     sum = Reduce(z, result.timing);
     result.timing.reduce_ms += Milliseconds(start);
 
-    const SumRange phase2_range{
-        0.8 / static_cast<double>(config.num_experts), 1.2};
     start = Clock::now();
-    inverse = Inverse(sum, phase2_range, result.timing);
+    inverse = Inverse(sum, phase2_inverse_, result.timing);
     result.timing.inverse_ms += Milliseconds(start);
 
     start = Clock::now();
@@ -291,6 +324,11 @@ class GroupedSoftmax::Impl {
     return sum;
   }
 
+  void ApplyActiveExpertMask(Ct& value) const {
+    if (config.SemanticExperts() == config.num_experts) return;
+    ops.MultiplyPlainAndRescale(value, active_expert_mask_);
+  }
+
   Ct Multiply(const Ct& left, const Ct& right,
               SoftmaxBreakdown& timing) const {
     const int level =
@@ -311,35 +349,81 @@ class GroupedSoftmax::Impl {
     ++timing.bootstraps;
   }
 
-  void MultiplyWithoutRescale(Ct& value, double scalar) const {
-    const int level = utils::Level(*context, value);
+  struct PreparedRefresh {
+    std::optional<Constant<Word>> before_boot;
+    std::optional<Constant<Word>> after_boot;
+  };
+
+  struct PreparedInverseIteration {
+    bool refresh = false;
+    PreparedRefresh bn;
+    PreparedRefresh an;
+    Constant<Word> add_two;
+  };
+
+  struct PreparedInversePlan {
+    Constant<Word> initial_scaling;
+    std::vector<PreparedInverseIteration> iterations;
+    Constant<Word> final_scaling;
+    int input_level = -1;
+    int output_level = -1;
+    double input_scale = 0.0;
+    double output_scale = 0.0;
+  };
+
+  Constant<Word> EncodeMultiplyScalar(int level, double scalar) const {
+    if (level <= 0) {
+      throw std::invalid_argument(
+          "Softmax scalar multiplication has no rescale level");
+    }
     Constant<Word> encoded;
-    context->encoder_.EncodeConstant(encoded, level, 1.0, scalar);
-    Ct result;
-    context->Mult(result, value, encoded);
-    value = std::move(result);
+    context->encoder_.EncodeConstant(
+        encoded, level, context->param_.GetRescalePrimeProd(level), scalar);
+    return encoded;
   }
 
-  void RefreshWithScaling(Ct& value, double factor,
-                          SoftmaxBreakdown& timing) const {
+  PreparedRefresh PrepareRefresh(int& level, double& scale,
+                                 double factor) const {
+    PreparedRefresh result;
     if (factor > 1.0) {
-      ops.MultiplyScalarAndRescale(value, 1.0 / factor);
+      result.before_boot = EncodeMultiplyScalar(level, 1.0 / factor);
+      --level;
+    }
+    level = context->boot_param_.GetEndLevel();
+    scale = context->param_.GetScale(level);
+    if (factor > 1.0) {
+      result.after_boot = EncodeMultiplyScalar(level, factor);
+      --level;
+    }
+    return result;
+  }
+
+  void RefreshWithScaling(Ct& value, const PreparedRefresh& prepared,
+                          SoftmaxBreakdown& timing) const {
+    if (prepared.before_boot) {
+      ops.MultiplyScalarAndRescale(value, *prepared.before_boot);
     }
     Bootstrap(value, timing);
-    if (factor > 1.0) MultiplyWithoutRescale(value, factor);
+    if (prepared.after_boot) {
+      ops.MultiplyScalarAndRescale(value, *prepared.after_boot);
+    }
   }
 
-  Ct Inverse(const Ct& input, SumRange range,
-             SoftmaxBreakdown& timing) const {
+  PreparedInversePlan PrepareInverse(int input_level, double input_scale,
+                                     SumRange range) const {
+    PreparedInversePlan plan;
+    plan.input_level = input_level;
+    plan.input_scale = input_scale;
     const double initial_scaling = 2.0 / (range.lo + range.hi);
-    Ct bn;
-    context->Copy(bn, input);
-    ops.MultiplyScalarAndRescale(bn, initial_scaling);
-
-    Ct an;
-    bool has_an = false;
+    plan.initial_scaling =
+        EncodeMultiplyScalar(input_level, initial_scaling);
+    int bn_level = input_level - 1;
+    double bn_scale = input_scale;
+    int an_level = -1;
+    double an_scale = 0.0;
     double simulated_an = 1.0;
     double simulated_bn = range.lo * initial_scaling;
+    plan.iterations.reserve(config.goldschmidt_iterations);
     for (int iteration = 0; iteration < config.goldschmidt_iterations;
          ++iteration) {
       const double factor = 2.0 - simulated_bn;
@@ -358,16 +442,64 @@ class GroupedSoftmax::Impl {
       int headroom = bn_factor > 1.0 ? 1 : 0;
       if (iteration > 0 && an_factor > 1.0) ++headroom;
 
-      if (utils::Level(*context, bn) <=
-          config.inverse_level_threshold + headroom) {
-        RefreshWithScaling(bn, bn_factor, timing);
-        if (iteration > 0) RefreshWithScaling(an, an_factor, timing);
+      PreparedInverseIteration prepared;
+      if (bn_level <= config.inverse_level_threshold + headroom) {
+        prepared.refresh = true;
+        prepared.bn = PrepareRefresh(bn_level, bn_scale, bn_factor);
+        if (iteration > 0) {
+          prepared.an = PrepareRefresh(an_level, an_scale, an_factor);
+        }
+      }
+      context->encoder_.EncodeConstant(prepared.add_two, bn_level, bn_scale,
+                                       2.0);
+      const int correction_level = bn_level;
+      const double correction_scale = bn_scale;
+      --bn_level;
+      bn_scale = correction_scale * correction_scale /
+                 context->param_.GetRescalePrimeProd(correction_level);
+      if (iteration == 0) {
+        an_level = correction_level;
+        an_scale = correction_scale;
+      } else {
+        const int product_level = std::min(an_level, correction_level);
+        an_level = product_level - 1;
+        an_scale = an_scale * correction_scale /
+                   context->param_.GetRescalePrimeProd(product_level);
+      }
+      plan.iterations.push_back(std::move(prepared));
+      simulated_an = predicted_an;
+      simulated_bn = predicted_bn;
+    }
+    plan.final_scaling = EncodeMultiplyScalar(an_level, initial_scaling);
+    plan.output_level = an_level - 1;
+    plan.output_scale = an_scale;
+    return plan;
+  }
+
+  Ct Inverse(const Ct& input, const PreparedInversePlan& plan,
+             SoftmaxBreakdown& timing) const {
+    if (utils::Level(*context, input) != plan.input_level) {
+      throw std::invalid_argument("Softmax inverse input level mismatch");
+    }
+    context->AssertSameScale(input, plan.input_scale);
+    Ct bn;
+    context->Copy(bn, input);
+    ops.MultiplyScalarAndRescale(bn, plan.initial_scaling);
+
+    Ct an;
+    bool has_an = false;
+    for (int iteration = 0; iteration < config.goldschmidt_iterations;
+         ++iteration) {
+      const auto& prepared = plan.iterations.at(iteration);
+      if (prepared.refresh) {
+        RefreshWithScaling(bn, prepared.bn, timing);
+        if (iteration > 0) RefreshWithScaling(an, prepared.an, timing);
       }
 
       Ct negated;
       context->Neg(negated, bn);
       Ct correction = std::move(negated);
-      ops.AddScalar(correction, 2.0);
+      ops.AddScalar(correction, prepared.add_two);
       Ct next_bn = Multiply(bn, correction, timing);
       if (iteration == 0) {
         an = std::move(correction);
@@ -376,57 +508,20 @@ class GroupedSoftmax::Impl {
         an = Multiply(an, correction, timing);
       }
       bn = std::move(next_bn);
-      simulated_an = predicted_an;
-      simulated_bn = predicted_bn;
     }
     if (!has_an) throw std::logic_error("Goldschmidt produced no numerator");
-    ops.MultiplyScalarAndRescale(an, initial_scaling);
+    ops.MultiplyScalarAndRescale(an, plan.final_scaling);
     return an;
-  }
-
-  int SimulateInverseOutputLevel(int level, SumRange range) const {
-    int bn_level = level - 1;
-    int an_level = -1;
-    double simulated_an = 1.0;
-    const double initial_scaling = 2.0 / (range.lo + range.hi);
-    double simulated_bn = range.lo * initial_scaling;
-    const int fresh_level = context->boot_param_.GetEndLevel();
-    for (int iteration = 0; iteration < config.goldschmidt_iterations;
-         ++iteration) {
-      const double factor = 2.0 - simulated_bn;
-      const double predicted_bn = simulated_bn * factor;
-      const double predicted_an =
-          iteration == 0 ? factor : simulated_an * factor;
-      const double bn_desired = std::abs(predicted_bn) * 16.0;
-      const double bn_factor =
-          bn_desired <= 1.0
-              ? 1.0
-              : std::exp2(std::ceil(std::log2(bn_desired)));
-      const double an_factor =
-          std::abs(predicted_an) <= 1.0
-              ? 1.0
-              : std::exp2(std::ceil(std::log2(std::abs(predicted_an))));
-      int headroom = bn_factor > 1.0 ? 1 : 0;
-      if (iteration > 0 && an_factor > 1.0) ++headroom;
-      if (bn_level <= config.inverse_level_threshold + headroom) {
-        bn_level = fresh_level;
-        if (iteration > 0) an_level = fresh_level;
-      }
-      const int correction_level = bn_level;
-      --bn_level;
-      an_level = iteration == 0
-                     ? correction_level
-                     : std::min(an_level, correction_level) - 1;
-      simulated_an = predicted_an;
-      simulated_bn = predicted_bn;
-    }
-    return an_level - 1;
   }
 
   std::shared_ptr<BootContext<Word>> context;
   UserInterface<Word>& interface;
   SoftmaxConfig config;
   utils::CkksOps ops;
+  Constant<Word> preprocess_scale_;
+  Plaintext<Word> active_expert_mask_;
+  PreparedInversePlan phase1_inverse_;
+  PreparedInversePlan phase2_inverse_;
   double c0;
   int input_level = -1;
   int output_level = -1;

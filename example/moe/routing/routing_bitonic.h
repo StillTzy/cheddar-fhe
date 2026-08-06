@@ -23,13 +23,20 @@ namespace cheddar::moe {
  */
 struct BitonicRoutingConfig {
   std::size_t sequence_length = 128;
+  // num_experts is the power-of-two physical network width. A semantic
+  // expert count such as E=60 is represented as semantic_num_experts=60 and
+  // num_experts=64.
   std::size_t num_experts = 8;
+  std::size_t semantic_num_experts = 0;
   std::size_t top_k = 2;
   std::size_t capacity_factor_numerator = 2;
   std::size_t capacity_factor_denominator = 1;
   std::size_t num_slots = 1U << 15;
 
+  std::size_t SemanticExperts() const;
   std::size_t TopT() const;
+  std::size_t TopKNetworkWidth() const;
+  std::size_t TopTNetworkWidth() const;
   std::size_t CubeSlots() const;
   std::size_t CubeCount() const;
   std::size_t RanksPerCiphertext() const;

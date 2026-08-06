@@ -8,30 +8,14 @@
 #include <string>
 #include <utility>
 
+#include "common/layout.h"
 #include "common/utils.h"
 
 namespace cheddar::moe {
 namespace {
 
-std::size_t CeilDiv(std::size_t value, std::size_t divisor) {
-  return (value + divisor - 1) / divisor;
-}
-
-bool IsPowerOfTwo(std::size_t value) {
-  return value != 0 && (value & (value - 1)) == 0;
-}
-
-std::size_t FloorPowerOfTwo(std::size_t value) {
-  if (value == 0) return 0;
-  std::size_t result = 1;
-  while (result <= value / 2) result *= 2;
-  return result;
-}
-
 std::size_t DeriveBlockSize(std::size_t slots, std::size_t experts) {
-  const auto bound = static_cast<std::size_t>(
-      std::floor(std::sqrt(static_cast<double>(slots / experts))));
-  return FloorPowerOfTwo(bound);
+  return FloorPowerOfTwoSqrt(slots, experts, "Dispatch block");
 }
 
 int NormalizeRotation(std::size_t slots, long long rotation) {
@@ -81,14 +65,31 @@ void DispatchConfig::Init() {
       capacity_factor_denominator == 0 || num_slots == 0) {
     throw std::invalid_argument("DispatchConfig values must be positive");
   }
-  top_t = top_k * capacity_factor_numerator * sequence_length /
-          (capacity_factor_denominator * num_experts);
+  top_t = top_t_override == 0
+              ? ComputeCapacity(top_k, sequence_length, num_experts,
+                                {capacity_factor_numerator,
+                                 capacity_factor_denominator})
+                    .quotient
+              : top_t_override;
+  if (top_t == 0) {
+    throw std::invalid_argument("DispatchConfig derived zero TopT");
+  }
   block_size = DeriveBlockSize(num_slots, num_experts);
   dims_per_ct = num_slots / sequence_length;
+  if (dims_per_ct == 0) {
+    throw std::invalid_argument(
+        "DispatchConfig requires num_slots >= sequence_length");
+  }
   num_token_cts = CeilDiv(hidden_size, dims_per_ct);
   num_c_blocks = CeilDiv(sequence_length, block_size);
   num_r_blocks = CeilDiv(top_t, block_size);
-  mask_blocks_per_ct = num_slots / (num_experts * block_size * block_size);
+  const std::size_t cube_slots = CheckedMultiply(
+      CheckedMultiply(num_experts, block_size, "Dispatch cube footprint"),
+      block_size, "Dispatch cube footprint");
+  if (cube_slots > num_slots) {
+    throw std::invalid_argument("Dispatch cube footprint exceeds num_slots");
+  }
+  mask_blocks_per_ct = num_slots / cube_slots;
   num_mask_cts = CeilDiv(num_c_blocks, mask_blocks_per_ct);
   dims_per_expert_ct = num_slots / top_t;
   num_expert_cts = CeilDiv(hidden_size, dims_per_expert_ct);
@@ -98,28 +99,24 @@ void DispatchConfig::Init() {
 
 void DispatchConfig::Validate() const {
   if (!IsPowerOfTwo(sequence_length) || !IsPowerOfTwo(num_experts) ||
-      !IsPowerOfTwo(hidden_size) || !IsPowerOfTwo(block_size) ||
-      !IsPowerOfTwo(top_t)) {
+      !IsPowerOfTwo(block_size) || !IsPowerOfTwo(top_t)) {
     throw std::invalid_argument(
-        "Dispatch requires power-of-two sequence, expert, hidden, block, and "
-        "TopT sizes");
+        "Dispatch physical sequence, expert, block, and TopT sizes must be "
+        "powers of two");
   }
   if (top_t == 0 || top_t > sequence_length || block_size == 0 ||
       mask_blocks_per_ct == 0 || dims_per_ct == 0 ||
-      sequence_length % block_size != 0 || top_t % block_size != 0 ||
       num_slots % sequence_length != 0 || num_slots % top_t != 0 ||
       dims_per_ct % block_size != 0 || dims_per_expert_ct % dims_per_ct != 0) {
     throw std::invalid_argument(
         "DispatchConfig has incompatible slot divisibility");
   }
-  if (num_r_blocks != 1) {
-    throw std::invalid_argument(
-        "The current routing settings require exactly one rank block");
-  }
 }
 
 std::size_t DispatchConfig::CubeSlots() const {
-  return num_experts * block_size * block_size;
+  return CheckedMultiply(
+      CheckedMultiply(num_experts, block_size, "Dispatch cube footprint"),
+      block_size, "Dispatch cube footprint");
 }
 
 std::size_t DispatchConfig::MaskLogicalBlockCount(std::size_t mask_ct) const {
@@ -129,17 +126,40 @@ std::size_t DispatchConfig::MaskLogicalBlockCount(std::size_t mask_ct) const {
              : std::min(mask_blocks_per_ct, num_c_blocks - first);
 }
 
+std::size_t DispatchConfig::SequentialHiddenStride() const {
+  return NextPowerOfTwo(hidden_size, "Dispatch sequential hidden stride");
+}
+
+std::size_t DispatchConfig::SequentialTokensPerCiphertext() const {
+  return num_slots / SequentialHiddenStride();
+}
+
+std::size_t DispatchConfig::NumSequentialTokenCiphertexts() const {
+  const std::size_t tokens_per_ct = SequentialTokensPerCiphertext();
+  if (tokens_per_ct == 0) {
+    throw std::invalid_argument(
+        "Dispatch sequential hidden stride exceeds num_slots");
+  }
+  return CeilDiv(sequence_length, tokens_per_ct);
+}
+
 RankAssignment MakeSyntheticAssignment(const DispatchConfig& config,
                                        std::uint32_t seed) {
   std::mt19937 generator(seed);
   RankAssignment assignment(config.num_experts,
                             std::vector<int>(config.top_t, -1));
-  for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+  const std::size_t active_experts =
+      config.num_experts_model == 0 ? config.num_experts
+                                    : config.num_experts_model;
+  const std::size_t active_top_t =
+      config.top_t_model == 0 ? config.top_t : config.top_t_model;
+  for (std::size_t expert = 0; expert < active_experts; ++expert) {
     std::vector<int> tokens(config.sequence_length);
     std::iota(tokens.begin(), tokens.end(), 0);
     std::shuffle(tokens.begin(), tokens.end(), generator);
     // Leave deterministic empty ranks so zero-output behavior is exercised.
-    const std::size_t used = config.top_t - (expert % 3);
+    const std::size_t used =
+        active_top_t > expert % 3 ? active_top_t - (expert % 3) : 0;
     for (std::size_t rank = 0; rank < used; ++rank) {
       assignment[expert][rank] = tokens[rank];
     }
@@ -205,14 +225,26 @@ std::vector<std::vector<Complex>> PackInterleavedTokens(
 
 std::vector<std::vector<Complex>> PackSequentialTokens(
     const DispatchConfig& config, const Embeddings& embeddings) {
-  const std::size_t tokens_per_ct = config.num_slots / config.hidden_size;
-  const std::size_t count = CeilDiv(config.sequence_length, tokens_per_ct);
+  if (embeddings.size() != config.sequence_length) {
+    throw std::invalid_argument("PackSequentialTokens token count mismatch");
+  }
+  const std::size_t hidden_stride = config.SequentialHiddenStride();
+  const std::size_t tokens_per_ct = config.SequentialTokensPerCiphertext();
+  if (tokens_per_ct == 0) {
+    throw std::invalid_argument(
+        "PackSequentialTokens hidden stride exceeds num_slots");
+  }
   std::vector<std::vector<Complex>> result(
-      count, std::vector<Complex>(config.num_slots, Complex{0.0, 0.0}));
+      config.NumSequentialTokenCiphertexts(),
+      std::vector<Complex>(config.num_slots, Complex{0.0, 0.0}));
   for (std::size_t token = 0; token < config.sequence_length; ++token) {
+    if (embeddings[token].size() != config.hidden_size) {
+      throw std::invalid_argument(
+          "PackSequentialTokens hidden size mismatch");
+    }
     for (std::size_t dim = 0; dim < config.hidden_size; ++dim) {
       result[token / tokens_per_ct]
-            [(token % tokens_per_ct) * config.hidden_size + dim] =
+            [(token % tokens_per_ct) * hidden_stride + dim] =
                 embeddings[token][dim];
     }
   }
@@ -223,7 +255,7 @@ void ValidateDispatchLayouts(const DispatchConfig& config) {
   config.Validate();
   const auto assignment = MakeSyntheticAssignment(config);
   const auto packed = PackRankMasks(config, assignment);
-  if (packed.size() != config.num_mask_cts) {
+  if (packed.size() != config.num_mask_cts * config.num_r_blocks) {
     throw std::logic_error("Packed rank-mask ciphertext count mismatch");
   }
   for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
@@ -237,9 +269,13 @@ void ValidateDispatchLayouts(const DispatchConfig& config) {
       const std::size_t slot =
           local_block * config.CubeSlots() +
           expert * config.block_size * config.block_size +
-          rank * config.block_size +
+          (rank % config.block_size) * config.block_size +
           static_cast<std::size_t>(token) % config.block_size;
-      if (std::abs(packed[mask_ct][slot].real() - 1.0) > 1e-12) {
+      const std::size_t r_block = rank / config.block_size;
+      if (std::abs(
+              packed[mask_ct * config.num_r_blocks + r_block][slot].real() -
+              1.0) >
+          1e-12) {
         throw std::logic_error("Packed rank-mask slot map mismatch");
       }
     }
@@ -287,8 +323,9 @@ class RotAccDispatch::Impl {
                            mask_level);
       }
     }
-    for (std::size_t rank = 1; rank < config.top_t; ++rank) {
-      request.AddRequest(static_cast<int>(rank * config.block_size),
+    for (std::size_t local_rank = 1; local_rank < config.block_size;
+         ++local_rank) {
+      request.AddRequest(static_cast<int>(local_rank * config.block_size),
                          mask_level);
     }
     for (std::size_t expert = 1; expert < config.num_experts; ++expert) {
@@ -357,22 +394,29 @@ class RotAccDispatch::Impl {
 
     // Canonicalize each logical C-block without consuming a level. Other
     // packed cubes remain outside the first block selected below.
-    std::vector<Ct> canonical_masks(config.num_c_blocks);
+    std::vector<Ct> canonical_masks(config.num_c_blocks * config.num_r_blocks);
     for (std::size_t c_block = 0; c_block < config.num_c_blocks; ++c_block) {
       const std::size_t mask_ct = c_block / config.mask_blocks_per_ct;
       const std::size_t local = c_block % config.mask_blocks_per_ct;
-      const std::size_t input_index = mask_ct * config.num_r_blocks;
-      canonical_masks[c_block] =
-          RotateOrCopy(rank_masks[input_index],
-                       static_cast<int>(local * config.CubeSlots()));
+      for (std::size_t r_block = 0; r_block < config.num_r_blocks; ++r_block) {
+        const std::size_t input_index =
+            mask_ct * config.num_r_blocks + r_block;
+        canonical_masks[c_block * config.num_r_blocks + r_block] =
+            RotateOrCopy(rank_masks[input_index],
+                         static_cast<int>(local * config.CubeSlots()));
+      }
     }
 
     for (std::size_t rank = 0; rank < config.top_t; ++rank) {
+      const std::size_t r_block = rank / config.block_size;
+      const std::size_t local_rank = rank % config.block_size;
       std::vector<Ct> baby_masks(config.num_c_blocks);
-      const int baby_rotation = static_cast<int>(rank * config.block_size);
+      const int baby_rotation =
+          static_cast<int>(local_rank * config.block_size);
       for (std::size_t c_block = 0; c_block < config.num_c_blocks; ++c_block) {
-        baby_masks[c_block] =
-            RotateOrCopy(canonical_masks[c_block], baby_rotation);
+        baby_masks[c_block] = RotateOrCopy(
+            canonical_masks[c_block * config.num_r_blocks + r_block],
+            baby_rotation);
       }
 
       for (std::size_t expert = 0; expert < config.num_experts; ++expert) {

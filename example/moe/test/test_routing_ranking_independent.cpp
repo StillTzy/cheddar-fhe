@@ -1,4 +1,4 @@
-#include "routing_naiveblocked.h"
+#include "routing/routing_naiveblocked.h"
 
 #include <algorithm>
 #include <chrono>
@@ -17,6 +17,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "common/layout.h"
 #include "extension/BootParameter.h"
 
 namespace {
@@ -67,7 +68,7 @@ std::vector<std::vector<double>> GenerateScores(
     std::vector<std::vector<double>> scores(
         config.num_experts,
         std::vector<double>(config.sequence_length, 0.0));
-    for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+    for (std::size_t expert = 0; expert < config.SemanticExperts(); ++expert) {
       for (std::size_t token = 0; token < config.sequence_length; ++token) {
         scores[expert][token] =
             distribution(generator) +
@@ -85,18 +86,18 @@ std::vector<std::vector<double>> GenerateScores(
     }
     return true;
   };
-  const std::size_t expert_groups = config.num_experts / config.top_k;
+  const std::size_t expert_groups = config.SemanticExperts() / config.top_k;
   const std::size_t occurrences =
       (config.sequence_length + expert_groups - 1) / expert_groups;
   std::size_t selected_modulus = config.top_k * occurrences + 1;
   while (!is_prime(selected_modulus)) ++selected_modulus;
   std::size_t unselected_modulus =
-      std::max(config.num_experts, config.sequence_length) + 1;
+      std::max(config.SemanticExperts(), config.sequence_length) + 1;
   while (!is_prime(unselected_modulus)) ++unselected_modulus;
   std::vector<std::vector<double>> scores(
       config.num_experts,
       std::vector<double>(config.sequence_length, 0.0));
-  for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+  for (std::size_t expert = 0; expert < config.SemanticExperts(); ++expert) {
     for (std::size_t token = 0; token < config.sequence_length; ++token) {
       const std::size_t selected_group = token % expert_groups;
       const std::size_t expert_group = expert / config.top_k;
@@ -132,7 +133,7 @@ std::vector<std::vector<Complex>> PackScores(
   for (std::size_t token = 0; token < config.sequence_length; ++token) {
     const std::size_t ciphertext = token / config.stage1_tokens_per_ct;
     const std::size_t local_token = token % config.stage1_tokens_per_ct;
-    for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+    for (std::size_t expert = 0; expert < config.SemanticExperts(); ++expert) {
       messages[ciphertext][expert * layer_stride + local_token] =
           scores[expert][token];
     }
@@ -168,7 +169,7 @@ std::vector<std::vector<int>> ExpectedRanks(
       std::vector<bool>(config.sequence_length, false));
   for (std::size_t token = 0; token < config.sequence_length; ++token) {
     std::vector<std::pair<double, std::size_t>> candidates;
-    for (std::size_t expert = 0; expert < config.num_experts; ++expert)
+    for (std::size_t expert = 0; expert < config.SemanticExperts(); ++expert)
       candidates.emplace_back(scores[expert][token], expert);
     std::sort(candidates.begin(), candidates.end(), std::greater<>());
     for (std::size_t rank = 0; rank < config.top_k; ++rank)
@@ -176,7 +177,7 @@ std::vector<std::vector<int>> ExpectedRanks(
   }
   std::vector<std::vector<int>> ranks(
       config.num_experts, std::vector<int>(config.TopT(), -1));
-  for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+  for (std::size_t expert = 0; expert < config.SemanticExperts(); ++expert) {
     std::vector<std::pair<double, std::size_t>> candidates;
     for (std::size_t token = 0; token < config.sequence_length; ++token)
       if (topk[expert][token]) candidates.emplace_back(scores[expert][token], token);
@@ -201,46 +202,54 @@ bool Verify(const Environment& environment,
   for (const auto& value : result.scored_masks) scored.push_back(Decrypt(environment, value));
   const std::size_t layer_stride = config.sequence_length * config.sequence_length;
   std::size_t support_errors = 0;
+  double max_rank_error = 0.0;
   double max_scored_error = 0.0;
-  for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
-    const std::size_t ciphertext = expert / config.stage2_experts_per_ct;
-    const std::size_t local_expert = expert % config.stage2_experts_per_ct;
-    for (std::size_t rank = 0; rank < config.TopT(); ++rank) {
-      for (std::size_t token = 0; token < config.sequence_length; ++token) {
-        const std::size_t slot = local_expert * layer_stride +
-                                 rank * config.sequence_length + token;
-        const bool expected_mask = expected[expert][rank] == static_cast<int>(token);
-        const bool actual_mask = masks[ciphertext][slot].real() > 0.3;
+  double padding_max_abs = 0.0;
+  for (std::size_t ciphertext = 0; ciphertext < masks.size(); ++ciphertext) {
+    for (std::size_t slot = 0; slot < config.num_slots; ++slot) {
+      const std::size_t local_expert = slot / layer_stride;
+      const std::size_t within_expert = slot % layer_stride;
+      const std::size_t rank = within_expert / config.sequence_length;
+      const std::size_t token = within_expert % config.sequence_length;
+      const std::size_t expert =
+          ciphertext * config.stage2_experts_per_ct + local_expert;
+      const bool expected_mask =
+          expert < config.num_experts && rank < config.TopT() &&
+          expected[expert][rank] == static_cast<int>(token);
+      const double actual_rank = masks[ciphertext][slot].real();
+      const double actual_scored = scored[ciphertext][slot].real();
+      const bool actual_mask = actual_rank > 0.3;
         if (actual_mask != expected_mask) ++support_errors;
-        const double reference = expected_mask ? scores[expert][token] : 0.0;
-        max_scored_error = std::max(
-            max_scored_error,
-            std::abs(scored[ciphertext][slot].real() - reference));
+      const double rank_reference = expected_mask ? 1.0 : 0.0;
+      const double scored_reference =
+          expected_mask && expert < config.SemanticExperts()
+              ? scores[expert][token]
+              : 0.0;
+      max_rank_error =
+          std::max(max_rank_error, std::abs(actual_rank - rank_reference));
+      max_scored_error = std::max(
+          max_scored_error, std::abs(actual_scored - scored_reference));
+      if (expert >= config.SemanticExperts() || rank >= config.TopT()) {
+        padding_max_abs = std::max(
+            padding_max_abs,
+            std::max(std::abs(actual_rank), std::abs(actual_scored)));
       }
     }
   }
   std::cout << "[Verification] ranking-independent support_errors="
-            << support_errors << ", max_scored_error=" << std::scientific
-            << max_scored_error << std::endl;
-  return support_errors == 0 && max_scored_error < 0.3;
-}
-
-bool ParseCapacity(const std::string& value, std::size_t& numerator,
-                   std::size_t& denominator) {
-  const auto slash = value.find('/');
-  try {
-    numerator = std::stoull(value.substr(0, slash));
-    denominator = slash == std::string::npos ? 1 : std::stoull(value.substr(slash + 1));
-    return numerator != 0 && denominator != 0;
-  } catch (...) {
-    return false;
-  }
+            << support_errors << ", max_rank_error=" << std::scientific
+            << max_rank_error << ", max_scored_error=" << max_scored_error
+            << ", padding_max_abs=" << padding_max_abs << std::endl;
+  return support_errors == 0 && max_rank_error < 0.3 &&
+         max_scored_error < 0.3 && padding_max_abs < 0.3;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
   cheddar::moe::RankingIndependentRoutingConfig config;
+  std::size_t model_experts = config.num_experts;
+  std::string capacity_factor = "2";
   std::string parameter_path =
       std::string(MOE_PARAMETER_DIR) + "/bootparam_40_64bit.json";
   bool check_layout = false;
@@ -256,18 +265,31 @@ int main(int argc, char** argv) {
       else if (arg == "--random-scores") random_scores = true;
       else if (arg == "--separated-scores") random_scores = false;
       else if (arg == "--sequence-length") config.sequence_length = std::stoull(need("--sequence-length"));
-      else if (arg == "--num-experts") config.num_experts = std::stoull(need("--num-experts"));
+      else if (arg == "--num-experts") model_experts = std::stoull(need("--num-experts"));
       else if (arg == "--top-k") config.top_k = std::stoull(need("--top-k"));
-      else if (arg == "--capacity-factor") {
-        if (!ParseCapacity(need("--capacity-factor"), config.capacity_factor_numerator,
-                           config.capacity_factor_denominator)) throw std::invalid_argument("Invalid capacity factor");
-      } else if (arg == "--parameter") parameter_path = need("--parameter");
+      else if (arg == "--capacity-factor")
+        capacity_factor = need("--capacity-factor");
+      else if (arg == "--parameter") parameter_path = need("--parameter");
       else throw std::invalid_argument("Unknown argument: " + arg);
     }
+    const auto factor = cheddar::moe::ParseCapacityFactor(capacity_factor);
+    const auto layout = cheddar::moe::PlanRankingIndependentRoutingLayout(
+        {.sequence_length = config.sequence_length,
+         .num_experts = model_experts,
+         .top_k = config.top_k,
+         .capacity_factor = factor},
+        1U << 15);
+    config.semantic_num_experts = model_experts;
+    config.num_experts = layout.moe.num_experts_layout;
+    config.capacity_factor_numerator = factor.numerator;
+    config.capacity_factor_denominator = factor.denominator;
     config.Init(1U << 15);
     std::cout << "Cheddar ranking-independent routing baseline (naiveblocked): sequence_length="
-              << config.sequence_length << ", experts=" << config.num_experts
-              << ", top_k=" << config.top_k << ", top_t=" << config.TopT()
+              << config.sequence_length
+              << ", E_model=" << config.SemanticExperts()
+              << ", E_layout=" << config.num_experts
+              << ", K_model=" << config.top_k
+              << ", U_model=" << config.TopT()
               << ", stage1_cts=" << config.num_stage1_cts
               << ", stage2_cts=" << config.num_stage2_cts
               << ", scores=" << (random_scores ? "random" : "separated")
@@ -299,7 +321,8 @@ int main(int argc, char** argv) {
               << std::endl;
     return Verify(environment, config, scores, result) ? 0 : 1;
   } catch (const std::exception& error) {
-    std::cerr << "routing_naiveblocked failed: " << error.what() << std::endl;
+    std::cerr << "test_routing_ranking_independent failed: " << error.what()
+              << std::endl;
     return 1;
   }
 }

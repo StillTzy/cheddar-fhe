@@ -39,10 +39,11 @@ StripedMatrix BuildPackedTranspose(const DispatchConfig& config) {
 }
 
 StripedMatrix BuildSequentialExtract(const DispatchConfig& config,
-                                     std::size_t tokens_per_ct) {
+                                     std::size_t tokens_per_ct,
+                                     std::size_t hidden_stride) {
   utils::MatrixBuilder builder(static_cast<int>(config.num_slots));
   for (std::size_t token = 0; token < tokens_per_ct; ++token) {
-    builder.Add(static_cast<int>(token * config.hidden_size),
+    builder.Add(static_cast<int>(token * hidden_stride),
                 static_cast<int>(token * config.block_size), 1.0);
   }
   return builder.Finish();
@@ -81,7 +82,8 @@ class NaiveDispatch::Impl {
         config(std::move(config)),
         debug_handler(std::move(debug_handler)) {
     this->config.Validate();
-    tokens_per_ct = this->config.num_slots / this->config.hidden_size;
+    hidden_stride = this->config.SequentialHiddenStride();
+    tokens_per_ct = this->config.SequentialTokensPerCiphertext();
     if (tokens_per_ct == 0 || this->config.block_size % tokens_per_ct != 0 ||
         (tokens_per_ct & (tokens_per_ct - 1)) != 0) {
       throw std::invalid_argument(
@@ -89,8 +91,7 @@ class NaiveDispatch::Impl {
           "block_size");
     }
     token_cts_per_block = this->config.block_size / tokens_per_ct;
-    num_token_cts =
-        (this->config.sequence_length + tokens_per_ct - 1) / tokens_per_ct;
+    num_token_cts = this->config.NumSequentialTokenCiphertexts();
   }
 
   void Prepare(const std::vector<Ct>& rank_masks) {
@@ -99,7 +100,8 @@ class NaiveDispatch::Impl {
     transpose = std::make_unique<utils::PreparedTransform>(
         context, BuildPackedTranspose(config), mask_level);
     extract = std::make_unique<utils::PreparedTransform>(
-        context, BuildSequentialExtract(config, tokens_per_ct), mask_level - 1);
+        context, BuildSequentialExtract(config, tokens_per_ct, hidden_stride),
+        mask_level - 1);
 
     EvkRequest request;
     transpose->AddRequiredRotations(request);
@@ -112,8 +114,9 @@ class NaiveDispatch::Impl {
                            mask_level - 1);
       }
     }
-    for (std::size_t rank = 1; rank < config.top_t; ++rank) {
-      request.AddRequest(static_cast<int>(rank), mask_level - 1);
+    for (std::size_t local_rank = 1; local_rank < config.block_size;
+         ++local_rank) {
+      request.AddRequest(static_cast<int>(local_rank), mask_level - 1);
     }
     for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
       for (std::size_t sub = 0; sub < token_cts_per_block; ++sub) {
@@ -124,13 +127,13 @@ class NaiveDispatch::Impl {
         }
       }
     }
-    for (std::size_t step = 1; step < config.hidden_size; step *= 2) {
+    for (std::size_t step = 1; step < hidden_stride; step *= 2) {
       request.AddRequest(
           NormalizeRotation(config.num_slots, -static_cast<long long>(step)),
           mask_level - 2);
     }
     for (std::size_t step = 1; step < tokens_per_ct; step *= 2) {
-      request.AddRequest(static_cast<int>(step * config.hidden_size),
+      request.AddRequest(static_cast<int>(step * hidden_stride),
                          mask_level - 3);
     }
     interface.PrepareRotationKey(request);
@@ -175,23 +178,29 @@ class NaiveDispatch::Impl {
 
     // The packed transpose is identical in every cube, so local cubes can be
     // canonicalized afterwards without another plaintext transform or level.
-    std::vector<Ct> canonical_masks(config.num_c_blocks);
+    std::vector<Ct> canonical_masks(config.num_c_blocks * config.num_r_blocks);
     for (std::size_t c_block = 0; c_block < config.num_c_blocks; ++c_block) {
       const std::size_t mask_ct = c_block / config.mask_blocks_per_ct;
       const std::size_t local = c_block % config.mask_blocks_per_ct;
-      const std::size_t input_index = mask_ct * config.num_r_blocks;
-      canonical_masks[c_block] =
-          RotateOrCopy(transposed[input_index],
-                       static_cast<int>(local * config.CubeSlots()));
+      for (std::size_t r_block = 0; r_block < config.num_r_blocks; ++r_block) {
+        const std::size_t input_index =
+            mask_ct * config.num_r_blocks + r_block;
+        canonical_masks[c_block * config.num_r_blocks + r_block] =
+            RotateOrCopy(transposed[input_index],
+                         static_cast<int>(local * config.CubeSlots()));
+      }
     }
 
     std::vector<Ct> outputs(config.num_experts * config.top_t);
     const std::size_t period = config.block_size * config.block_size;
     for (std::size_t rank = 0; rank < config.top_t; ++rank) {
+      const std::size_t r_block = rank / config.block_size;
+      const std::size_t local_rank = rank % config.block_size;
       std::vector<Ct> baby_masks(config.num_c_blocks);
       for (std::size_t c_block = 0; c_block < config.num_c_blocks; ++c_block) {
-        baby_masks[c_block] =
-            RotateOrCopy(canonical_masks[c_block], static_cast<int>(rank));
+        baby_masks[c_block] = RotateOrCopy(
+            canonical_masks[c_block * config.num_r_blocks + r_block],
+            static_cast<int>(local_rank));
       }
 
       for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
@@ -205,7 +214,7 @@ class NaiveDispatch::Impl {
           Ct source = RotateOrCopy(baby_masks[c_block], giant_rotation);
           Ct expanded;
           extract->Evaluate(context, expanded, source, interface.GetEvkMap());
-          for (std::size_t step = 1; step < config.hidden_size; step *= 2) {
+          for (std::size_t step = 1; step < hidden_stride; step *= 2) {
             const int rotation = NormalizeRotation(
                 config.num_slots, -static_cast<long long>(step));
             Ct rotated = RotateOrCopy(expanded, rotation);
@@ -221,7 +230,7 @@ class NaiveDispatch::Impl {
         }
         for (std::size_t step = 1; step < tokens_per_ct; step *= 2) {
           Ct rotated = RotateOrCopy(
-              accumulated, static_cast<int>(step * config.hidden_size));
+              accumulated, static_cast<int>(step * hidden_stride));
           Ct sum;
           context->Add(sum, accumulated, rotated);
           accumulated = std::move(sum);
@@ -242,6 +251,7 @@ class NaiveDispatch::Impl {
   std::unique_ptr<utils::PreparedTransform> transpose;
   std::unique_ptr<utils::PreparedTransform> extract;
   std::size_t tokens_per_ct = 0;
+  std::size_t hidden_stride = 0;
   std::size_t token_cts_per_block = 0;
   std::size_t num_token_cts = 0;
   int mask_level = -1;

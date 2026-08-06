@@ -26,7 +26,10 @@ namespace cheddar::moe {
  */
 struct NaiveBlockedRoutingConfig {
   std::size_t sequence_length = 128;
+  // num_experts is the physical power-of-two width. semantic_num_experts
+  // preserves model metadata; capacity is derived after expert padding.
   std::size_t num_experts = 8;
+  std::size_t semantic_num_experts = 0;
   std::size_t top_k = 2;
   std::size_t capacity_factor_numerator = 2;
   std::size_t capacity_factor_denominator = 1;
@@ -37,6 +40,7 @@ struct NaiveBlockedRoutingConfig {
   std::size_t num_stage1_cts = 0;
   std::size_t num_stage2_cts = 0;
 
+  std::size_t SemanticExperts() const;
   std::size_t TopT() const;
   void Init(std::size_t slots);
   void Validate() const;

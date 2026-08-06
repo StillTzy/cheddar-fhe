@@ -61,6 +61,12 @@ class PreparedTransform::Impl {
     if (plaintext_scale == 0.0) {
       plaintext_scale = context->param_.GetRescalePrimeProd(input_level);
     }
+    if (matrix.size() == 1 && matrix.begin()->first == 0) {
+      diagonal_plaintext = std::make_unique<Plaintext<Word>>();
+      context->encoder_.Encode(*diagonal_plaintext, input_level,
+                               plaintext_scale, matrix.begin()->second);
+      return;
+    }
     if (centered_min_key) {
       centered_transform = std::make_unique<UnscaledLinearTransform<Word>>(
           context, std::move(matrix), input_level, plaintext_scale);
@@ -74,6 +80,7 @@ class PreparedTransform::Impl {
 
   int input_level;
   bool rescale_output;
+  std::unique_ptr<Plaintext<Word>> diagonal_plaintext;
   std::unique_ptr<LinearTransform<Word>> transform;
   std::unique_ptr<UnscaledLinearTransform<Word>> centered_transform;
 };
@@ -90,7 +97,9 @@ PreparedTransform::PreparedTransform(ConstContextPtr<Word> context,
 PreparedTransform::~PreparedTransform() = default;
 
 void PreparedTransform::AddRequiredRotations(EvkRequest& request) const {
-  if (impl_->centered_transform) {
+  if (impl_->diagonal_plaintext) {
+    return;
+  } else if (impl_->centered_transform) {
     impl_->centered_transform->AddRequiredRotations(request);
   } else {
     impl_->transform->AddRequiredRotations(request);
@@ -106,7 +115,15 @@ void PreparedTransform::Evaluate(ConstContextPtr<Word> context, Ct& result,
         std::to_string(impl_->input_level) + ", got " +
         std::to_string(Level(*context, input)));
   }
-  if (impl_->centered_transform) {
+  if (impl_->diagonal_plaintext) {
+    Ct product;
+    context->Mult(product, input, *impl_->diagonal_plaintext);
+    if (impl_->rescale_output) {
+      context->Rescale(result, product);
+    } else {
+      result = std::move(product);
+    }
+  } else if (impl_->centered_transform) {
     Ct unscaled;
     impl_->centered_transform->Evaluate(context, unscaled, input, keys);
     if (impl_->rescale_output) {
@@ -123,20 +140,25 @@ CkksOps::CkksOps(ConstContextPtr<Word> context,
                  const UserInterface<Word>& interface)
     : context_(std::move(context)), interface_(interface) {}
 
-void CkksOps::AddScalar(Ct& value, double scalar) const {
-  const int level = Level(*context_, value);
-  Constant<Word> encoded;
-  context_->encoder_.EncodeConstant(encoded, level, value.GetScale(), scalar);
+void CkksOps::PrepareLevelDownConstants(int maximum_level) {
+  if (maximum_level < 0 || maximum_level > context_->param_.max_level_) {
+    throw std::invalid_argument("Invalid maximum level-down level");
+  }
+  for (int level = 1; level <= maximum_level; ++level) {
+    if (level_down_constants_.count(level) != 0) continue;
+    context_->encoder_.EncodeConstant(
+        level_down_constants_[level], level,
+        context_->param_.GetRescalePrimeProd(level), 1.0);
+  }
+}
+
+void CkksOps::AddScalar(Ct& value, const Constant<Word>& encoded) const {
   Ct result;
   context_->Add(result, value, encoded);
   value = std::move(result);
 }
 
-void CkksOps::AddVector(Ct& value,
-                        const std::vector<Complex>& message) const {
-  Plaintext<Word> encoded;
-  context_->encoder_.Encode(encoded, Level(*context_, value), value.GetScale(),
-                            message);
+void CkksOps::AddVector(Ct& value, const Plaintext<Word>& encoded) const {
   Ct result;
   context_->Add(result, value, encoded);
   value = std::move(result);
@@ -148,11 +170,8 @@ void CkksOps::Negate(Ct& value) const {
   value = std::move(result);
 }
 
-void CkksOps::MultiplyScalarAndRescale(Ct& value, double scalar) const {
-  const int level = Level(*context_, value);
-  Constant<Word> encoded;
-  context_->encoder_.EncodeConstant(
-      encoded, level, context_->param_.GetRescalePrimeProd(level), scalar);
+void CkksOps::MultiplyScalarAndRescale(
+    Ct& value, const Constant<Word>& encoded) const {
   Ct product;
   context_->Mult(product, value, encoded);
   Ct result;
@@ -161,11 +180,7 @@ void CkksOps::MultiplyScalarAndRescale(Ct& value, double scalar) const {
 }
 
 void CkksOps::MultiplyPlainAndRescale(
-    Ct& value, const std::vector<Complex>& message) const {
-  const int level = Level(*context_, value);
-  Plaintext<Word> encoded;
-  context_->encoder_.Encode(
-      encoded, level, context_->param_.GetRescalePrimeProd(level), message);
+    Ct& value, const Plaintext<Word>& encoded) const {
   Ct product;
   context_->Mult(product, value, encoded);
   Ct result;
@@ -181,7 +196,14 @@ void CkksOps::LevelDownInplace(Ct& value, int target_level) const {
                                 std::to_string(target_level));
   }
   while (Level(*context_, value) > target_level) {
-    MultiplyScalarAndRescale(value, 1.0);
+    const int level = Level(*context_, value);
+    const auto encoded = level_down_constants_.find(level);
+    if (encoded == level_down_constants_.end()) {
+      throw std::logic_error(
+          "Level-down scalar was not prepared for input level " +
+          std::to_string(level));
+    }
+    MultiplyScalarAndRescale(value, encoded->second);
   }
 }
 

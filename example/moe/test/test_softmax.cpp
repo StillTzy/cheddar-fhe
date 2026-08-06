@@ -19,8 +19,9 @@
 #include "UserInterface.h"
 #include "extension/BootContext.h"
 #include "extension/BootParameter.h"
-#include "routing.h"
-#include "routing_frontend.h"
+#include "common/layout.h"
+#include "routing/routing.h"
+#include "routing/routing_frontend.h"
 
 namespace {
 
@@ -145,18 +146,18 @@ std::vector<double> StableSoftmax(const RoutingFrontendConfig& config,
   std::vector<double> result(config.num_slots, 0.0);
   for (std::size_t token = 0; token < config.sequence_length; ++token) {
     double maximum = -std::numeric_limits<double>::infinity();
-    for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+    for (std::size_t expert = 0; expert < config.SemanticExperts(); ++expert) {
       maximum = std::max(
           maximum, logits[expert * config.GateGroupStride() + token]);
     }
     double sum = 0.0;
-    for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+    for (std::size_t expert = 0; expert < config.SemanticExperts(); ++expert) {
       const std::size_t index =
           expert * config.GateGroupStride() + token;
       result[index] = std::exp(logits[index] - maximum);
       sum += result[index];
     }
-    for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+    for (std::size_t expert = 0; expert < config.SemanticExperts(); ++expert) {
       result[expert * config.GateGroupStride() + token] /= sum;
     }
   }
@@ -203,7 +204,7 @@ bool VerifySoftmax(const Environment& environment,
   double maximum = -std::numeric_limits<double>::infinity();
   for (std::size_t token = 0; token < config.sequence_length; ++token) {
     double sum = 0.0;
-    for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+    for (std::size_t expert = 0; expert < config.SemanticExperts(); ++expert) {
       const std::size_t index =
           expert * config.GateGroupStride() + token;
       active[index] = 1;
@@ -244,17 +245,26 @@ bool VerifyCubes(const Environment& environment,
       const auto cube = Decrypt(environment, ciphertexts[destination]);
       std::vector<std::uint8_t> active(config.num_slots, 0);
       std::vector<double> expected(config.num_slots, 0.0);
-      const std::size_t first = destination * config.stage1_rows;
-      const std::size_t last =
-          std::min(first + config.stage1_rows, config.num_experts);
-      for (std::size_t expert = first; expert < last; ++expert) {
-        const std::size_t local = expert - first;
-        for (std::size_t token = 0; token < config.sequence_length; ++token) {
-          const std::size_t target =
-              local * config.stage1_rows * config.sequence_length + token;
-          active[target] = 1;
-          expected[target] =
-              scores[expert * config.GateGroupStride() + token].real();
+      for (std::size_t local_block = 0;
+           local_block < config.Stage1LogicalBlockCount(destination);
+           ++local_block) {
+        const std::size_t global_block =
+            destination * config.Stage1BlocksPerCiphertext() + local_block;
+        const std::size_t first = global_block * config.Stage1BlockSize();
+        const std::size_t last =
+            std::min(first + config.Stage1BlockSize(), config.num_experts);
+        for (std::size_t expert = first; expert < last; ++expert) {
+          const std::size_t local_expert = expert - first;
+          for (std::size_t token = 0; token < config.sequence_length; ++token) {
+            const std::size_t target =
+                local_block * config.Stage1BlockSlots() +
+                local_expert * config.Stage1BlockSize() *
+                    config.sequence_length +
+                token;
+            active[target] = 1;
+            expected[target] =
+                scores[expert * config.GateGroupStride() + token].real();
+          }
         }
       }
       const auto stats = CompareLayout(cube, expected, active);
@@ -284,7 +294,7 @@ std::vector<std::vector<bool>> PlainRouting(
       std::vector<bool>(config.sequence_length, false));
   for (std::size_t token = 0; token < config.sequence_length; ++token) {
     std::vector<std::pair<double, std::size_t>> candidates;
-    for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+    for (std::size_t expert = 0; expert < config.SemanticExperts(); ++expert) {
       candidates.emplace_back(
           probabilities[expert * config.GateGroupStride() + token], expert);
     }
@@ -294,12 +304,15 @@ std::vector<std::vector<bool>> PlainRouting(
     }
   }
   const std::size_t top_t =
-      config.capacity_factor_numerator * config.sequence_length * config.top_k /
-      (config.capacity_factor_denominator * config.num_experts);
+      cheddar::moe::ComputeCapacity(
+          config.top_k, config.sequence_length, config.num_experts,
+          {config.capacity_factor_numerator,
+           config.capacity_factor_denominator})
+          .quotient;
   std::vector<std::vector<bool>> result(
       config.num_experts,
       std::vector<bool>(config.sequence_length, false));
-  for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+  for (std::size_t expert = 0; expert < config.SemanticExperts(); ++expert) {
     std::vector<std::pair<double, std::size_t>> candidates;
     for (std::size_t token = 0; token < config.sequence_length; ++token) {
       if (topk[expert][token]) {
@@ -343,10 +356,15 @@ bool VerifyRouting(const Environment& environment,
       const std::size_t local_token = token % block_size;
       double combined = 0.0;
       for (std::size_t rank = 0; rank < routing_config.TopT(); ++rank) {
+        const std::size_t rank_block = rank / block_size;
+        const std::size_t local_rank = rank % block_size;
         const std::size_t slot =
             local_block * cube_size + expert * block_size * block_size +
-            rank * block_size + local_token;
-        combined += masks[ciphertext][slot].real();
+            local_rank * block_size + local_token;
+        combined +=
+            masks[ciphertext * routing_config.NumRankBlocks() + rank_block]
+                 [slot]
+                     .real();
       }
       if (!std::isfinite(combined)) {
         ++nonfinite;
@@ -429,8 +447,10 @@ int main(int argc, char** argv) {
       } else if (argument == "--top-k" && index + 1 < argc) {
         config.top_k = positive(argument, argv[++index]);
       } else if (argument == "--capacity-factor" && index + 1 < argc) {
-        config.capacity_factor_numerator = positive(argument, argv[++index]);
-        config.capacity_factor_denominator = 1;
+        const auto factor =
+            cheddar::moe::ParseCapacityFactor(argv[++index]);
+        config.capacity_factor_numerator = factor.numerator;
+        config.capacity_factor_denominator = factor.denominator;
       } else if (argument == "--check-layout") {
         check_layout = true;
       } else if (argument == "--skip-routing") {
@@ -444,9 +464,21 @@ int main(int argc, char** argv) {
         return 2;
       }
     }
+    const std::size_t model_experts = config.num_experts;
+    const auto layout = cheddar::moe::PlanMoeLayout(
+        {.sequence_length = config.sequence_length,
+         .num_experts = model_experts,
+         .top_k = config.top_k,
+         .hidden_size = config.input_dim,
+         .capacity_factor = {config.capacity_factor_numerator,
+                             config.capacity_factor_denominator}},
+        cheddar::moe::MoePaddingPolicy::kRouting);
+    config.semantic_num_experts = model_experts;
+    config.num_experts = layout.num_experts_layout;
     config.Validate();
     std::cout << "Cheddar routing frontend: D=" << config.input_dim
-              << " E=" << config.num_experts
+              << " E_model=" << config.SemanticExperts()
+              << " E_layout=" << config.num_experts
               << " G=" << config.sequence_length << " K=" << config.top_k
               << " CF=" << config.capacity_factor_numerator << "/"
               << config.capacity_factor_denominator
@@ -476,6 +508,7 @@ int main(int argc, char** argv) {
     if (run_routing) {
       routing_config.sequence_length = config.sequence_length;
       routing_config.num_experts = config.num_experts;
+      routing_config.semantic_num_experts = config.SemanticExperts();
       routing_config.top_k = config.top_k;
       routing_config.capacity_factor_numerator =
           config.capacity_factor_numerator;
@@ -483,6 +516,7 @@ int main(int argc, char** argv) {
           config.capacity_factor_denominator;
       routing_config.num_slots = config.num_slots;
       routing_config.stage1_rows = config.stage1_rows;
+      routing_config.top_t_override = layout.top_t_model;
       routing_config.Validate();
       routing = std::make_unique<RoutingEngine>(
           environment.context, *environment.interface, routing_config);
@@ -554,7 +588,7 @@ int main(int argc, char** argv) {
     std::cout << "[Result] " << (pass ? "PASS" : "FAIL") << std::endl;
     return pass ? 0 : 1;
   } catch (const std::exception& error) {
-    std::cerr << "softmax_matrix failed: " << error.what() << std::endl;
+    std::cerr << "test_softmax failed: " << error.what() << std::endl;
     return 1;
   }
 }

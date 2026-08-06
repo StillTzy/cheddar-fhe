@@ -21,7 +21,13 @@ struct CombineConfig {
   std::size_t capacity_factor_numerator = 2;
   std::size_t capacity_factor_denominator = 1;
   std::size_t num_slots = 1U << 15;
-  std::size_t stage1_rows = 16;
+  std::size_t stage1_rows = 0;
+  std::size_t top_t_override = 0;
+
+  std::size_t num_experts_model = 0;
+  std::size_t top_k_model = 0;
+  std::size_t top_t_model = 0;
+  std::size_t hidden_size_model = 0;
 
   std::size_t top_t = 0;
   std::size_t block_size = 0;
@@ -39,10 +45,12 @@ struct CombineConfig {
 
   void Init();
   void Validate() const;
+  std::size_t Stage1BlockSize() const;
   std::size_t CubeSlots() const;
   std::size_t MaskLogicalBlockCount(std::size_t mask_ct) const;
   std::size_t Stage1BlockSlots() const;
   std::size_t Stage1LogicalBlockCount(std::size_t stage1_ct) const;
+  std::size_t SequentialHiddenStride() const;
   std::size_t NaiveTokensPerCiphertext() const;
   std::size_t NumNaiveOutputCiphertexts() const;
 };

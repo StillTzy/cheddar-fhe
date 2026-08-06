@@ -23,23 +23,38 @@ struct RoutingComparisonConfig {
 
 struct RoutingConfig {
   std::size_t sequence_length = 128;
+  // num_experts is the power-of-two physical layout width. Set
+  // semantic_num_experts when a model width such as E=60 is padded to E=64.
   std::size_t num_experts = 8;
+  std::size_t semantic_num_experts = 0;
   std::size_t top_k = 2;
   std::size_t capacity_factor_numerator = 2;
   std::size_t capacity_factor_denominator = 1;
   std::size_t num_slots = 1U << 15;
-  std::size_t stage1_rows = 16;
+  // Zero selects the reference implementation's dynamic block size.
+  std::size_t stage1_rows = 0;
+  // Zero computes TopT from the physical expert width. A non-zero override is
+  // used only by an explicit layout adapter.
+  std::size_t top_t_override = 0;
   double norm_range = 0.9;
   RoutingComparisonConfig comparisons;
 
+  std::size_t SemanticExperts() const;
   std::size_t TopT() const;
+  std::size_t Stage1BlockSize() const;
+  std::size_t Stage1BlockSlots() const;
+  std::size_t Stage1BlocksPerCiphertext() const;
+  std::size_t Stage1LogicalBlockCount(std::size_t ciphertext) const;
   std::size_t PaddedExperts() const;
   std::size_t NumStage1Blocks() const;
   std::size_t NumStage1Ciphertexts() const;
   std::size_t Stage2BlockSize() const;
+  std::size_t Stage2BlockSlots() const;
   std::size_t NumStage2Blocks() const;
   std::size_t Stage2BlocksPerCiphertext() const;
+  std::size_t Stage2LogicalBlockCount(std::size_t ciphertext) const;
   std::size_t NumStage2Ciphertexts() const;
+  std::size_t NumRankBlocks() const;
   void Validate() const;
 };
 

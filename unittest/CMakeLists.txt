@@ -17,11 +17,18 @@ target_link_libraries(basic_test
 
 add_executable(dispatch_layout_test DispatchLayout.cpp
                ${CMAKE_SOURCE_DIR}/example/moe/dispatch/dispatch.cpp
+               ${CMAKE_SOURCE_DIR}/example/moe/common/layout.cpp
                ${CMAKE_SOURCE_DIR}/example/moe/common/utils.cpp)
 target_include_directories(dispatch_layout_test PRIVATE
                            ${CMAKE_SOURCE_DIR}/example/moe)
 target_link_libraries(dispatch_layout_test
                       PRIVATE cheddar gtest_main nlohmann_json::nlohmann_json)
+
+add_executable(moe_layout_test MoeLayout.cpp
+               ${CMAKE_SOURCE_DIR}/example/moe/common/layout.cpp)
+target_include_directories(moe_layout_test PRIVATE
+                           ${CMAKE_SOURCE_DIR}/example/moe)
+target_link_libraries(moe_layout_test PRIVATE gtest_main)
 
 if (ENABLE_EXTENSION)
   add_executable(boot_test Bootstrapping.cpp)

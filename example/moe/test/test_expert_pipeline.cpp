@@ -19,12 +19,13 @@
 
 #include "UserInterface.h"
 #include "combine/combine.h"
+#include "common/layout.h"
 #include "common/utils.h"
 #include "dispatch/dispatch.h"
-#include "expert.h"
+#include "expert/expert.h"
 #include "extension/BootContext.h"
 #include "extension/BootParameter.h"
-#include "gelu.h"
+#include "expert/gelu.h"
 
 namespace {
 
@@ -461,6 +462,13 @@ int main(int argc, char** argv) {
     bool check_layout = false;
     std::size_t warmup = 0;
     std::size_t runs = 2;
+    std::size_t sequence_length = 128;
+    std::size_t model_experts = 8;
+    std::size_t model_top_k = 2;
+    std::size_t hidden_size = 64;
+    std::size_t expert_hidden_size = 64;
+    std::size_t polynomial_degree = 127;
+    cheddar::moe::Rational capacity_factor{2, 1};
     auto parse_count = [](const std::string& flag, const char* value) {
       try {
         return static_cast<std::size_t>(std::stoull(value));
@@ -476,24 +484,60 @@ int main(int argc, char** argv) {
         warmup = parse_count(argument, argv[++index]);
       } else if (argument == "--runs" && index + 1 < argc) {
         runs = parse_count(argument, argv[++index]);
+      } else if (argument == "--sequence-length" && index + 1 < argc) {
+        sequence_length = parse_count(argument, argv[++index]);
+      } else if (argument == "--num-experts" && index + 1 < argc) {
+        model_experts = parse_count(argument, argv[++index]);
+      } else if (argument == "--top-k" && index + 1 < argc) {
+        model_top_k = parse_count(argument, argv[++index]);
+      } else if (argument == "--capacity-factor" && index + 1 < argc) {
+        capacity_factor = cheddar::moe::ParseCapacityFactor(argv[++index]);
+      } else if (argument == "--hidden-size" && index + 1 < argc) {
+        hidden_size = parse_count(argument, argv[++index]);
+      } else if (argument == "--expert-hidden-size" &&
+                 index + 1 < argc) {
+        expert_hidden_size = parse_count(argument, argv[++index]);
+      } else if (argument == "--degree" && index + 1 < argc) {
+        polynomial_degree = parse_count(argument, argv[++index]);
       } else if (argument == "--check-layout") {
         check_layout = true;
       } else {
         std::cerr << "Usage: " << argv[0]
-                  << " [--parameters FILE] [--warmup N] [--runs N]"
+                  << " [--parameters FILE] [--sequence-length G]"
+                  << " [--num-experts E] [--top-k K]"
+                  << " [--capacity-factor CF] [--hidden-size D]"
+                  << " [--expert-hidden-size H] [--degree N]"
+                  << " [--warmup N] [--runs N]"
                   << " [--check-layout]" << std::endl;
         return 2;
       }
     }
-    if (runs == 0) throw std::invalid_argument("--runs must be positive");
+    if (runs == 0 || sequence_length == 0 || model_experts == 0 ||
+        model_top_k == 0 || hidden_size == 0 || expert_hidden_size == 0 ||
+        polynomial_degree == 0) {
+      throw std::invalid_argument("pipeline dimensions and runs must be positive");
+    }
+
+    const auto layout = cheddar::moe::PlanMoeLayout(
+        {.sequence_length = sequence_length,
+         .num_experts = model_experts,
+         .top_k = model_top_k,
+         .hidden_size = hidden_size,
+         .capacity_factor = capacity_factor},
+        cheddar::moe::MoePaddingPolicy::kDispatchCombine);
 
     DispatchConfig dispatch_config;
-    dispatch_config.sequence_length = 128;
-    dispatch_config.num_experts = 8;
-    dispatch_config.hidden_size = 64;
-    dispatch_config.top_k = 2;
-    dispatch_config.capacity_factor_numerator = 2;
-    dispatch_config.capacity_factor_denominator = 1;
+    dispatch_config.sequence_length = layout.sequence_length_layout;
+    dispatch_config.num_experts_model = layout.num_experts_model;
+    dispatch_config.top_k_model = layout.top_k_model;
+    dispatch_config.top_t_model = layout.top_t_model;
+    dispatch_config.hidden_size_model = layout.hidden_size_model;
+    dispatch_config.num_experts = layout.num_experts_layout;
+    dispatch_config.hidden_size = layout.hidden_size_layout;
+    dispatch_config.top_k = layout.top_k_layout;
+    dispatch_config.top_t_override = layout.top_t_layout;
+    dispatch_config.capacity_factor_numerator = capacity_factor.numerator;
+    dispatch_config.capacity_factor_denominator = capacity_factor.denominator;
     dispatch_config.Init();
 
     CombineConfig combine_config;
@@ -501,6 +545,11 @@ int main(int argc, char** argv) {
     combine_config.num_experts = dispatch_config.num_experts;
     combine_config.hidden_size = dispatch_config.hidden_size;
     combine_config.top_k = dispatch_config.top_k;
+    combine_config.num_experts_model = layout.num_experts_model;
+    combine_config.top_k_model = layout.top_k_model;
+    combine_config.top_t_model = layout.top_t_model;
+    combine_config.hidden_size_model = layout.hidden_size_model;
+    combine_config.top_t_override = layout.top_t_layout;
     combine_config.capacity_factor_numerator =
         dispatch_config.capacity_factor_numerator;
     combine_config.capacity_factor_denominator =
@@ -512,16 +561,22 @@ int main(int argc, char** argv) {
     expert_config.hidden_dim = 64;
     expert_config.output_dim = combine_config.hidden_size;
     expert_config.batch_size = dispatch_config.top_t;
-    expert_config.polynomial_degree = 127;
+    expert_config.hidden_dim = expert_hidden_size;
+    expert_config.polynomial_degree = static_cast<int>(polynomial_degree);
     ValidateCompatibleLayouts(dispatch_config, combine_config, expert_config);
 
-    std::cout << "Cheddar Dispatch->GELU Expert->Combine: T="
-              << dispatch_config.sequence_length
-              << " E=" << dispatch_config.num_experts
-              << " K=" << dispatch_config.top_k
-              << " TopT=" << dispatch_config.top_t
-              << " D=" << expert_config.input_dim
+    std::cout << "Cheddar Dispatch->GELU Expert->Combine: G_model="
+              << layout.sequence_length_model
+              << " E_model=" << layout.num_experts_model
+              << " E_layout=" << layout.num_experts_layout
+              << " K_model=" << layout.top_k_model
+              << " K_layout=" << layout.top_k_layout
+              << " U_model=" << layout.top_t_model
+              << " U_layout=" << layout.top_t_layout
+              << " D_model=" << layout.hidden_size_model
+              << " D_layout=" << layout.hidden_size_layout
               << " H=" << expert_config.hidden_dim
+              << " B=" << expert_config.batch_size
               << " degree=" << expert_config.polynomial_degree
               << " warmup=" << warmup << " runs=" << runs << std::endl;
     std::cout << "[Layout] dispatch_expert_combine=PASS" << std::endl;
@@ -645,9 +700,14 @@ int main(int argc, char** argv) {
               << static_cast<double>(memory.maximum_used) / kMiB << std::endl;
     std::cout << "[Operations] dispatch_to_expert_cts="
               << dispatch_config.num_experts * dispatch_config.num_expert_cts
-              << " expert_w1_pcmms_per_run=" << dispatch_config.num_experts
-              << " expert_w2_pcmms_per_run=" << dispatch_config.num_experts
-              << " expert_bootstraps_per_run=" << dispatch_config.num_experts
+              << " expert_w1_pcmms_per_run="
+              << dispatch_config.num_experts * expert_config.HiddenCiphertexts() *
+                     expert_config.InputCiphertexts()
+              << " expert_w2_pcmms_per_run="
+              << dispatch_config.num_experts * expert_config.OutputCiphertexts() *
+                     expert_config.HiddenCiphertexts()
+              << " expert_bootstraps_per_run="
+              << dispatch_config.num_experts * expert_config.HiddenCiphertexts()
               << std::endl;
     std::cout << "[Result] encrypted_dispatch_gelu_combine="
               << (pass ? "PASS" : "FAIL")
@@ -655,7 +715,7 @@ int main(int argc, char** argv) {
               << " host_repair=NO boundary_bootstrap=NO" << std::endl;
     return pass ? 0 : 1;
   } catch (const std::exception& error) {
-    std::cerr << "expert_pipeline_matrix failed: " << error.what()
+    std::cerr << "test_expert_pipeline failed: " << error.what()
               << std::endl;
     return 1;
   }

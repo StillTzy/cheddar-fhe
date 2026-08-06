@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 #include "common/utils.h"
+#include "common/layout.h"
 #include "composite_sign.h"
 
 namespace cheddar::moe {
@@ -21,14 +23,6 @@ using utils::MatrixBuilder;
 using utils::PreparedTransform;
 
 constexpr double kPairwiseInputScale = 0.5;
-
-bool IsPowerOfTwo(std::size_t value) {
-  return value != 0 && (value & (value - 1)) == 0;
-}
-
-std::size_t CeilDiv(std::size_t numerator, std::size_t denominator) {
-  return (numerator + denominator - 1) / denominator;
-}
 
 int NormalizeRotation(std::size_t slots, long long rotation) {
   const long long modulus = static_cast<long long>(slots);
@@ -139,17 +133,18 @@ class NaiveBlockedRoutingEngine::Impl {
   void Prepare() {
     if (prepared_) return;
     context_->PrepareEvalMod();
-    context_->PrepareEvalSpecialFFT(static_cast<int>(config_.num_slots));
+    context_->PrepareEvalSpecialFFT(
+        static_cast<int>(config_.num_slots),
+        BootVariant::kImaginaryRemoving);
     fresh_level_ = context_->boot_param_.GetEndLevel();
     fresh_scale_ = context_->param_.GetScale(fresh_level_);
+    ops_.PrepareLevelDownConstants(fresh_level_);
 
     const int pairwise_input_level = fresh_level_ - 2;
-    const double pairwise_input_scale =
-        context_->param_.GetScale(pairwise_input_level);
+    const double pairwise_input_scale = fresh_scale_;
     stage1_sign_.Prepare(pairwise_input_level, pairwise_input_scale);
     stage2_sign_.Prepare(pairwise_input_level, pairwise_input_scale);
-    indicator_sign_.Prepare(fresh_level_ - 1,
-                            context_->param_.GetScale(fresh_level_ - 1));
+    indicator_sign_.Prepare(fresh_level_ - 1, fresh_scale_);
     topk_sign_.Prepare(8, fresh_scale_);
 
     stage1_diff_ = std::make_unique<PreparedTransform>(
@@ -166,6 +161,7 @@ class NaiveBlockedRoutingEngine::Impl {
     stage1_sum_->AddRequiredRotations(rotation_requests_);
     stage2_transpose_->AddRequiredRotations(rotation_requests_);
     stage2_sum_rows_->AddRequiredRotations(rotation_requests_);
+    PreparePlaintexts(pairwise_input_level);
 
     context_->AddRequiredRotations(rotation_requests_,
                                    static_cast<int>(config_.num_slots));
@@ -223,17 +219,12 @@ class NaiveBlockedRoutingEngine::Impl {
   }
 
   Ct MultiplyPlainAndRescale(const Ct& input,
-                             const std::vector<Complex>& message) const {
+                             const Plaintext<Word>& plain) const {
     const int level = Level(*context_, input);
     if (level <= 0) {
       throw std::invalid_argument(
           "Ranking-independent plaintext multiplication requires a positive level");
     }
-    const double plaintext_scale =
-        context_->param_.GetRescalePrimeProd(level) *
-        context_->param_.GetScale(level - 1) / input.GetScale();
-    Plaintext<Word> plain;
-    context_->encoder_.Encode(plain, level, plaintext_scale, message);
     Ct product;
     context_->Mult(product, input, plain);
     Ct result;
@@ -245,37 +236,21 @@ class NaiveBlockedRoutingEngine::Impl {
                        const std::string& label) const {
     Ct result;
     sign.Evaluate(result, difference, label);
-    ops_.AddScalar(result, 0.5);
+    ops_.AddScalar(result, half_constants_.at(Level(*context_, result)));
     return result;
-  }
-
-  void AddRowZero(Ct& value, const std::vector<Complex>& message) const {
-    ops_.AddVector(value, message);
   }
 
   std::vector<Ct> EvaluateStage1(const std::vector<Ct>& input,
                                  std::vector<Ct>& selected) const {
     std::vector<Ct> masks(input.size());
     selected.resize(input.size());
-    const double norm_range = 0.9;
-    const double padded = static_cast<double>(config_.num_experts);
-    const double scale_factor = 2.0 * norm_range / (padded - 1.0);
-    const double offset = -norm_range * (1.0 + 1.0 / (padded - 1.0));
-    const double threshold =
-        -norm_range + (static_cast<double>(config_.top_k) - 0.5) * scale_factor;
-    // Keep the top-k comparator inside CompositeSign's validated domain.
-    const double max_shift =
-        std::max(std::abs(norm_range - threshold),
-                 std::abs(-norm_range - threshold)) *
-        2.0;
 
     for (std::size_t index = 0; index < input.size(); ++index) {
       Ct differences;
       stage1_diff_->Evaluate(context_, differences, input[index],
                              interface_.GetEvkMap());
       differences = MultiplyPlainAndRescale(
-          differences,
-          ConstantMessage(config_.num_slots, kPairwiseInputScale));
+          differences, pairwise_input_scale_);
       Ct comparisons = CompareAndAddHalf(
           stage1_sign_, differences,
           "NaiveBlocked:stage1:sign[" + std::to_string(index) + "]");
@@ -283,17 +258,16 @@ class NaiveBlockedRoutingEngine::Impl {
       stage1_sum_->Evaluate(context_, loss, comparisons,
                             interface_.GetEvkMap());
       Bootstrap(loss);
-      ops_.MultiplyScalarAndRescale(loss, scale_factor);
-      ops_.AddScalar(loss, offset);
-      ops_.AddScalar(loss, -threshold);
+      ops_.MultiplyScalarAndRescale(loss, stage1_loss_scale_);
+      ops_.AddScalar(loss, stage1_loss_shift_);
       ops_.Negate(loss);
-      ops_.MultiplyScalarAndRescale(loss, 1.0 / max_shift);
+      ops_.MultiplyScalarAndRescale(loss, stage1_loss_normalize_);
       Debug("NaiveBlocked:stage1:topk_input[" + std::to_string(index) + "]",
             loss);
       Ct mask = CompareAndAddHalf(
           topk_sign_, loss,
           "NaiveBlocked:stage1:topk[" + std::to_string(index) + "]");
-      mask = MultiplyPlainAndRescale(mask, Stage1RowZeroMask(index));
+      mask = MultiplyPlainAndRescale(mask, stage1_row_zero_masks_.at(index));
       Bootstrap(mask);
       Debug("NaiveBlocked:stage1:mask[" + std::to_string(index) + "]", mask);
       masks[index] = std::move(mask);
@@ -309,7 +283,7 @@ class NaiveBlockedRoutingEngine::Impl {
   std::vector<Complex> Stage1RowZeroMask(std::size_t ct_index) const {
     auto mask = ZeroMessage(config_.num_slots);
     const std::size_t token_base = ct_index * config_.stage1_tokens_per_ct;
-    for (std::size_t expert = 0; expert < config_.num_experts; ++expert) {
+    for (std::size_t expert = 0; expert < config_.SemanticExperts(); ++expert) {
       for (std::size_t token = 0; token < config_.stage1_tokens_per_ct; ++token) {
         if (token_base + token < config_.sequence_length) {
           mask[expert * config_.num_experts * config_.stage1_tokens_per_ct +
@@ -331,7 +305,7 @@ class NaiveBlockedRoutingEngine::Impl {
       const std::size_t token_base = source_ct * config_.stage1_tokens_per_ct;
       for (std::size_t expert = 0; expert < config_.num_experts; ++expert) {
         Ct isolated = MultiplyPlainAndRescale(
-            selected[source_ct], Stage1SourceRowMask(expert));
+            selected[source_ct], stage1_source_row_masks_.at(expert));
         const std::size_t destination_ct =
             expert / config_.stage2_experts_per_ct;
         const std::size_t local_expert =
@@ -352,7 +326,7 @@ class NaiveBlockedRoutingEngine::Impl {
     for (std::size_t index = 0; index < result.size(); ++index) {
       if (!initialized[index]) throw std::logic_error("NaiveBlocked regroup failed");
       result[index] = MultiplyPlainAndRescale(result[index],
-                                              Stage2ValidMask(index));
+                                              stage2_valid_masks_.at(index));
       Bootstrap(result[index]);
       Debug("NaiveBlocked:stage2:score[" + std::to_string(index) + "]",
             result[index]);
@@ -376,8 +350,9 @@ class NaiveBlockedRoutingEngine::Impl {
     const std::size_t base = ct_index * config_.stage2_experts_per_ct;
     const std::size_t valid =
         std::min(config_.stage2_experts_per_ct,
-                 config_.num_experts > base ? config_.num_experts - base
-                                             : std::size_t{0});
+                 config_.SemanticExperts() > base
+                     ? config_.SemanticExperts() - base
+                     : std::size_t{0});
     for (std::size_t expert = 0; expert < valid; ++expert) {
       for (std::size_t slot = 0; slot < cube; ++slot) {
         mask[expert * cube + slot] = 1.0;
@@ -404,8 +379,6 @@ class NaiveBlockedRoutingEngine::Impl {
 
     std::vector<Ct> rank_masks(config_.num_stage2_cts);
     std::vector<Ct> scored_masks(config_.num_stage2_cts);
-    const auto half = Stage2RowZeroHalf();
-    const auto thresholds = Stage2RankThresholds();
     for (std::size_t block = 0; block < stage2_scores.size(); ++block) {
       Ct by_column;
       context_->Copy(by_column, stage2_scores[block]);
@@ -419,31 +392,28 @@ class NaiveBlockedRoutingEngine::Impl {
       Ct difference;
       context_->Sub(difference, by_column, by_row);
       difference = MultiplyPlainAndRescale(
-          difference,
-          ConstantMessage(config_.num_slots, kPairwiseInputScale));
+          difference, pairwise_input_scale_);
       Ct comparisons = CompareAndAddHalf(
           stage2_sign_, difference,
           "NaiveBlocked:stage2:sign[" + std::to_string(block) + "]");
       Ct wins;
       stage2_sum_rows_->Evaluate(context_, wins, comparisons,
                                  interface_.GetEvkMap());
-      AddRowZero(wins, half);
-      wins = MultiplyPlainAndRescale(wins, Stage2RowZeroMask());
+      ops_.AddVector(wins, stage2_row_zero_half_);
+      wins = MultiplyPlainAndRescale(wins, stage2_row_zero_mask_);
       Bootstrap(wins);
       Debug("NaiveBlocked:stage2:wins[" + std::to_string(block) + "]", wins);
 
-      Ct normalized = MultiplyPlainAndRescale(
-          wins, RowZeroScale());
+      Ct normalized = MultiplyPlainAndRescale(wins, row_zero_scale_);
       ops_.Replicate(normalized, config_.num_slots, config_.sequence_length,
                      config_.sequence_length * config_.sequence_length);
-      AddRowZero(normalized, thresholds);
+      ops_.AddVector(normalized, stage2_rank_thresholds_);
       Debug("NaiveBlocked:stage2:normalized[" + std::to_string(block) + "]",
             normalized);
 
       Ct lower_input;
       context_->Copy(lower_input, normalized);
-      ops_.AddScalar(lower_input,
-                     0.25 / static_cast<double>(config_.sequence_length));
+      ops_.AddScalar(lower_input, indicator_lower_shift_);
       Ct lower = CompareAndAddHalf(
           indicator_sign_, lower_input,
           "NaiveBlocked:stage2:lower[" + std::to_string(block) + "]");
@@ -452,13 +422,12 @@ class NaiveBlockedRoutingEngine::Impl {
 
       Ct upper_input;
       context_->Copy(upper_input, normalized);
-      ops_.AddScalar(upper_input,
-                     -0.25 / static_cast<double>(config_.sequence_length));
+      ops_.AddScalar(upper_input, indicator_upper_shift_);
       Ct upper = CompareAndAddHalf(
           indicator_sign_, upper_input,
           "NaiveBlocked:stage2:upper[" + std::to_string(block) + "]");
       ops_.Negate(upper);
-      ops_.AddScalar(upper, 1.0);
+      ops_.AddScalar(upper, one_constants_.at(Level(*context_, upper)));
       Debug("NaiveBlocked:stage2:upper_mask[" + std::to_string(block) + "]",
             upper);
       context_->HMult(rank_masks[block], lower, upper,
@@ -551,6 +520,105 @@ class NaiveBlockedRoutingEngine::Impl {
     return message;
   }
 
+  Plaintext<Word> EncodeMultiplyPlain(
+      int level, const std::vector<Complex>& message) const {
+    Plaintext<Word> encoded;
+    context_->encoder_.Encode(
+        encoded, level, context_->param_.GetRescalePrimeProd(level), message);
+    return encoded;
+  }
+
+  Plaintext<Word> EncodeAddPlain(
+      int level, const std::vector<Complex>& message) const {
+    Plaintext<Word> encoded;
+    context_->encoder_.Encode(encoded, level, fresh_scale_, message);
+    return encoded;
+  }
+
+  Constant<Word> EncodeMultiplyScalar(int level, double scalar) const {
+    Constant<Word> encoded;
+    context_->encoder_.EncodeConstant(
+        encoded, level, context_->param_.GetRescalePrimeProd(level), scalar);
+    return encoded;
+  }
+
+  Constant<Word> EncodeAddScalar(int level, double scalar) const {
+    Constant<Word> encoded;
+    context_->encoder_.EncodeConstant(encoded, level, fresh_scale_, scalar);
+    return encoded;
+  }
+
+  void PreparePlaintexts(int pairwise_input_level) {
+    const int pairwise_source_level = pairwise_input_level + 1;
+    pairwise_input_scale_ = EncodeMultiplyPlain(
+        pairwise_source_level,
+        ConstantMessage(config_.num_slots, kPairwiseInputScale));
+
+    const int pairwise_output_level =
+        stage1_sign_.OutputLevel(pairwise_input_level);
+    const int topk_output_level = topk_sign_.OutputLevel(8);
+    const int indicator_input_level = fresh_level_ - 1;
+    const int indicator_output_level =
+        indicator_sign_.OutputLevel(indicator_input_level);
+    for (const int level : {pairwise_output_level, topk_output_level,
+                            indicator_output_level}) {
+      if (half_constants_.count(level) == 0) {
+        half_constants_[level] = EncodeAddScalar(level, 0.5);
+      }
+      if (one_constants_.count(level) == 0) {
+        one_constants_[level] = EncodeAddScalar(level, 1.0);
+      }
+    }
+
+    const double norm_range = 0.9;
+    const double padded = static_cast<double>(config_.num_experts);
+    const double scale_factor = 2.0 * norm_range / (padded - 1.0);
+    const double offset = -norm_range * (1.0 + 1.0 / (padded - 1.0));
+    const double threshold =
+        -norm_range + (static_cast<double>(config_.top_k) - 0.5) *
+                          scale_factor;
+    const double max_shift =
+        std::max(std::abs(norm_range - threshold),
+                 std::abs(-norm_range - threshold)) *
+        2.0;
+    stage1_loss_scale_ = EncodeMultiplyScalar(fresh_level_, scale_factor);
+    stage1_loss_shift_ =
+        EncodeAddScalar(fresh_level_ - 1, offset - threshold);
+    stage1_loss_normalize_ =
+        EncodeMultiplyScalar(fresh_level_ - 1, 1.0 / max_shift);
+
+    stage1_row_zero_masks_.reserve(config_.num_stage1_cts);
+    for (std::size_t index = 0; index < config_.num_stage1_cts; ++index) {
+      stage1_row_zero_masks_.push_back(
+          EncodeMultiplyPlain(topk_output_level, Stage1RowZeroMask(index)));
+    }
+    stage1_source_row_masks_.reserve(config_.num_experts);
+    for (std::size_t expert = 0; expert < config_.num_experts; ++expert) {
+      stage1_source_row_masks_.push_back(
+          EncodeMultiplyPlain(fresh_level_, Stage1SourceRowMask(expert)));
+    }
+    stage2_valid_masks_.reserve(config_.num_stage2_cts);
+    for (std::size_t index = 0; index < config_.num_stage2_cts; ++index) {
+      stage2_valid_masks_.push_back(
+          EncodeMultiplyPlain(fresh_level_ - 1, Stage2ValidMask(index)));
+    }
+
+    const int stage2_sum_level = pairwise_output_level - 1;
+    stage2_row_zero_half_ =
+        EncodeAddPlain(stage2_sum_level, Stage2RowZeroHalf());
+    stage2_row_zero_mask_ =
+        EncodeMultiplyPlain(stage2_sum_level, Stage2RowZeroMask());
+    row_zero_scale_ = EncodeMultiplyPlain(fresh_level_, RowZeroScale());
+    stage2_rank_thresholds_ =
+        EncodeAddPlain(fresh_level_ - 1, Stage2RankThresholds());
+    const double band =
+        0.25 / static_cast<double>(config_.sequence_length);
+    indicator_lower_shift_ =
+        EncodeAddScalar(indicator_input_level, band);
+    indicator_upper_shift_ =
+        EncodeAddScalar(indicator_input_level, -band);
+  }
+
   void Debug(const std::string& label, const Ct& value) const {
     if (debug_handler_) debug_handler_(label, value);
   }
@@ -564,6 +632,21 @@ class NaiveBlockedRoutingEngine::Impl {
   CompositeSign stage2_sign_;
   CompositeSign indicator_sign_;
   CkksOps ops_;
+  Plaintext<Word> pairwise_input_scale_;
+  std::map<int, Constant<Word>> half_constants_;
+  std::map<int, Constant<Word>> one_constants_;
+  Constant<Word> stage1_loss_scale_;
+  Constant<Word> stage1_loss_shift_;
+  Constant<Word> stage1_loss_normalize_;
+  std::vector<Plaintext<Word>> stage1_row_zero_masks_;
+  std::vector<Plaintext<Word>> stage1_source_row_masks_;
+  std::vector<Plaintext<Word>> stage2_valid_masks_;
+  Plaintext<Word> stage2_row_zero_half_;
+  Plaintext<Word> stage2_row_zero_mask_;
+  Plaintext<Word> row_zero_scale_;
+  Plaintext<Word> stage2_rank_thresholds_;
+  Constant<Word> indicator_lower_shift_;
+  Constant<Word> indicator_upper_shift_;
   std::unique_ptr<PreparedTransform> stage1_diff_;
   std::unique_ptr<PreparedTransform> stage1_sum_;
   std::unique_ptr<PreparedTransform> stage2_transpose_;
@@ -574,22 +657,33 @@ class NaiveBlockedRoutingEngine::Impl {
   bool prepared_ = false;
 };
 
+std::size_t NaiveBlockedRoutingConfig::SemanticExperts() const {
+  return semantic_num_experts == 0 ? num_experts : semantic_num_experts;
+}
+
 std::size_t NaiveBlockedRoutingConfig::TopT() const {
-  return top_k * capacity_factor_numerator * sequence_length /
-         (capacity_factor_denominator * num_experts);
+  return ComputeCapacity(top_k, sequence_length, num_experts,
+                         {capacity_factor_numerator,
+                          capacity_factor_denominator})
+      .quotient;
 }
 
 void NaiveBlockedRoutingConfig::Init(std::size_t slots) {
   num_slots = slots;
-  if (num_experts == 0 || sequence_length == 0) {
+  if (num_experts == 0 || sequence_length == 0 ||
+      SemanticExperts() == 0) {
     throw std::invalid_argument("NaiveBlocked routing dimensions must be positive");
   }
-  if (num_slots % (num_experts * num_experts) != 0 ||
-      num_slots % (sequence_length * sequence_length) != 0) {
+  const std::size_t expert_square = CheckedMultiply(
+      num_experts, num_experts, "NaiveBlocked Stage-1 footprint");
+  const std::size_t sequence_square = CheckedMultiply(
+      sequence_length, sequence_length, "NaiveBlocked Stage-2 footprint");
+  if (expert_square > num_slots || sequence_square > num_slots ||
+      num_slots % expert_square != 0 || num_slots % sequence_square != 0) {
     throw std::invalid_argument("NaiveBlocked routing slot divisibility failed");
   }
-  stage1_tokens_per_ct = num_slots / (num_experts * num_experts);
-  stage2_experts_per_ct = num_slots / (sequence_length * sequence_length);
+  stage1_tokens_per_ct = num_slots / expert_square;
+  stage2_experts_per_ct = num_slots / sequence_square;
   num_stage1_cts = CeilDiv(sequence_length, stage1_tokens_per_ct);
   num_stage2_cts = CeilDiv(num_experts, stage2_experts_per_ct);
   Validate();
@@ -602,14 +696,18 @@ void NaiveBlockedRoutingConfig::Validate() const {
       stage2_experts_per_ct == 0) {
     throw std::invalid_argument("NaiveBlocked routing dimensions must be positive");
   }
-  if (!IsPowerOfTwo(sequence_length) || !IsPowerOfTwo(num_experts) ||
-      !IsPowerOfTwo(top_k) || !IsPowerOfTwo(TopT())) {
+  if (!IsPowerOfTwo(sequence_length) || !IsPowerOfTwo(num_experts)) {
     throw std::invalid_argument(
-        "NaiveBlocked routing requires power-of-two sequence, experts, top-k and TopT");
+        "NaiveBlocked routing requires power-of-two sequence and physical experts");
   }
-  if (top_k > num_experts || TopT() > sequence_length ||
-      num_slots % (num_experts * num_experts) != 0 ||
-      num_slots % (sequence_length * sequence_length) != 0 ||
+  const std::size_t expert_square = CheckedMultiply(
+      num_experts, num_experts, "NaiveBlocked Stage-1 footprint");
+  const std::size_t sequence_square = CheckedMultiply(
+      sequence_length, sequence_length, "NaiveBlocked Stage-2 footprint");
+  if (SemanticExperts() > num_experts || top_k > SemanticExperts() ||
+      TopT() == 0 || TopT() > sequence_length ||
+      expert_square > num_slots || sequence_square > num_slots ||
+      num_slots % expert_square != 0 || num_slots % sequence_square != 0 ||
       !IsPowerOfTwo(stage1_tokens_per_ct) ||
       !IsPowerOfTwo(stage2_experts_per_ct)) {
     throw std::invalid_argument("NaiveBlocked routing layout constraint failed");
@@ -648,11 +746,33 @@ const EvkRequest& NaiveBlockedRoutingEngine::RotationRequests() const {
 void ValidateNaiveBlockedRoutingLayout(
     const NaiveBlockedRoutingConfig& config) {
   config.Validate();
-  const std::size_t stage1_cube =
-      config.num_experts * config.num_experts * config.stage1_tokens_per_ct;
-  const std::size_t stage2_cube =
-      config.stage2_experts_per_ct * config.sequence_length *
-      config.sequence_length;
+  const auto plan = PlanRankingIndependentRoutingLayout(
+      {.sequence_length = config.sequence_length,
+       .num_experts = config.SemanticExperts(),
+       .top_k = config.top_k,
+       .capacity_factor = {config.capacity_factor_numerator,
+                           config.capacity_factor_denominator}},
+      config.num_slots);
+  if (plan.moe.num_experts_layout != config.num_experts ||
+      plan.moe.top_t_model != config.TopT() ||
+      plan.stage1_tokens_per_ciphertext != config.stage1_tokens_per_ct ||
+      plan.stage2_experts_per_ciphertext != config.stage2_experts_per_ct ||
+      plan.num_stage1_ciphertexts != config.num_stage1_cts ||
+      plan.num_stage2_ciphertexts != config.num_stage2_cts) {
+    throw std::logic_error(
+        "NaiveBlocked derived layout does not match its planner");
+  }
+  const std::size_t stage1_cube = CheckedMultiply(
+      CheckedMultiply(config.num_experts, config.num_experts,
+                      "NaiveBlocked Stage-1 validation footprint"),
+      config.stage1_tokens_per_ct,
+      "NaiveBlocked Stage-1 validation footprint");
+  const std::size_t stage2_cube = CheckedMultiply(
+      CheckedMultiply(config.stage2_experts_per_ct,
+                      config.sequence_length,
+                      "NaiveBlocked Stage-2 validation footprint"),
+      config.sequence_length,
+      "NaiveBlocked Stage-2 validation footprint");
   if (stage1_cube != config.num_slots || stage2_cube > config.num_slots) {
     throw std::logic_error("NaiveBlocked cube footprint mismatch");
   }

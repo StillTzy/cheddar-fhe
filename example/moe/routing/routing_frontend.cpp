@@ -10,6 +10,7 @@
 
 #include <cuda_runtime_api.h>
 
+#include "common/layout.h"
 #include "common/utils.h"
 
 namespace cheddar::moe {
@@ -19,10 +20,6 @@ using Clock = std::chrono::steady_clock;
 using Ct = Ciphertext<RoutingWord>;
 using utils::MatrixBuilder;
 using utils::PreparedTransform;
-
-std::size_t CeilDiv(std::size_t numerator, std::size_t denominator) {
-  return (numerator + denominator - 1) / denominator;
-}
 
 StripedMatrix BuildGateMatrix(
     const RoutingFrontendConfig& config,
@@ -48,17 +45,25 @@ StripedMatrix BuildGateMatrix(
 StripedMatrix BuildCubeMatrix(const RoutingFrontendConfig& config,
                               std::size_t destination) {
   MatrixBuilder builder(static_cast<int>(config.num_slots));
-  const std::size_t first_expert = destination * config.stage1_rows;
-  const std::size_t final_expert =
-      std::min(first_expert + config.stage1_rows, config.num_experts);
-  for (std::size_t expert = first_expert; expert < final_expert; ++expert) {
-    const std::size_t local = expert - first_expert;
-    for (std::size_t token = 0; token < config.sequence_length; ++token) {
-      const std::size_t source =
-          expert * config.GateGroupStride() + token;
-      const std::size_t target =
-          local * config.stage1_rows * config.sequence_length + token;
-      builder.Add(static_cast<int>(target), static_cast<int>(source), 1.0);
+  const std::size_t block_size = config.Stage1BlockSize();
+  for (std::size_t local_block = 0;
+       local_block < config.Stage1LogicalBlockCount(destination);
+       ++local_block) {
+    const std::size_t global_block =
+        destination * config.Stage1BlocksPerCiphertext() + local_block;
+    const std::size_t first_expert = global_block * block_size;
+    const std::size_t final_expert =
+        std::min(first_expert + block_size, config.num_experts);
+    for (std::size_t expert = first_expert; expert < final_expert; ++expert) {
+      const std::size_t local_expert = expert - first_expert;
+      for (std::size_t token = 0; token < config.sequence_length; ++token) {
+        const std::size_t source =
+            expert * config.GateGroupStride() + token;
+        const std::size_t target =
+            local_block * config.Stage1BlockSlots() +
+            local_expert * block_size * config.sequence_length + token;
+        builder.Add(static_cast<int>(target), static_cast<int>(source), 1.0);
+      }
     }
   }
   return builder.Finish();
@@ -90,8 +95,43 @@ std::size_t RoutingFrontendConfig::NumGateInputCiphertexts() const {
   return CeilDiv(input_dim, GateDimsPerCiphertext());
 }
 
+std::size_t RoutingFrontendConfig::SemanticExperts() const {
+  return semantic_num_experts == 0 ? num_experts : semantic_num_experts;
+}
+
+std::size_t RoutingFrontendConfig::Stage1BlockSize() const {
+  return stage1_rows == 0
+             ? FloorPowerOfTwoSqrt(num_slots, sequence_length,
+                                   "Routing frontend Stage-1 block")
+             : stage1_rows;
+}
+
+std::size_t RoutingFrontendConfig::Stage1BlockSlots() const {
+  return CheckedMultiply(
+      CheckedMultiply(Stage1BlockSize(), Stage1BlockSize(),
+                      "Routing frontend Stage-1 footprint"),
+      sequence_length, "Routing frontend Stage-1 footprint");
+}
+
+std::size_t RoutingFrontendConfig::Stage1BlocksPerCiphertext() const {
+  return num_slots / Stage1BlockSlots();
+}
+
+std::size_t RoutingFrontendConfig::NumStage1Blocks() const {
+  return cheddar::moe::CeilDiv(num_experts, Stage1BlockSize());
+}
+
+std::size_t RoutingFrontendConfig::Stage1LogicalBlockCount(
+    std::size_t ciphertext) const {
+  const std::size_t first = ciphertext * Stage1BlocksPerCiphertext();
+  return first >= NumStage1Blocks()
+             ? 0
+             : std::min(Stage1BlocksPerCiphertext(), NumStage1Blocks() - first);
+}
+
 std::size_t RoutingFrontendConfig::NumStage1Ciphertexts() const {
-  return CeilDiv(num_experts, stage1_rows);
+  return cheddar::moe::CeilDiv(NumStage1Blocks(),
+                               Stage1BlocksPerCiphertext());
 }
 
 void RoutingFrontendConfig::Validate() const {
@@ -104,14 +144,19 @@ void RoutingFrontendConfig::Validate() const {
     throw std::invalid_argument(
         "Routing frontend requires power-of-two experts dividing slots");
   }
+  if (SemanticExperts() == 0 || SemanticExperts() > num_experts) {
+    throw std::invalid_argument(
+        "Routing frontend semantic experts exceed the physical layout");
+  }
   if (sequence_length > GateGroupStride()) {
     throw std::invalid_argument("Gate token lanes exceed the expert stride");
   }
-  if (stage1_rows == 0 ||
-      stage1_rows * stage1_rows * sequence_length > num_slots) {
-    throw std::invalid_argument("Stage-1 cube does not fit in one ciphertext");
+  if (Stage1BlockSlots() > num_slots ||
+      num_slots % Stage1BlockSlots() != 0) {
+    throw std::invalid_argument(
+        "Stage-1 cube footprint must fit and divide the slot count");
   }
-  if (top_k > num_experts || gate_input_level < 1) {
+  if (top_k > SemanticExperts() || gate_input_level < 1) {
     throw std::invalid_argument("Invalid routing selection or gate level");
   }
 }
@@ -155,7 +200,7 @@ GateData GenerateGateData(const RoutingFrontendConfig& config,
     auto& weights = data.weight_blocks[block];
     weights.assign(config.num_experts,
                    std::vector<double>(config.GateDimsPerCiphertext(), 0.0));
-    for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+    for (std::size_t expert = 0; expert < config.SemanticExperts(); ++expert) {
       for (std::size_t dimension = 0; dimension < active_dimensions;
            ++dimension) {
         const double weight = weight_distribution(weight_generator);
@@ -179,6 +224,8 @@ class RoutingFrontend::Impl {
         config(std::move(config)),
         softmax(this->context, interface,
                 SoftmaxConfig{.num_experts = this->config.num_experts,
+                              .semantic_num_experts =
+                                  this->config.SemanticExperts(),
                               .num_slots = this->config.num_slots}) {
     this->config.Validate();
   }
@@ -189,7 +236,8 @@ class RoutingFrontend::Impl {
       throw std::invalid_argument("Gate data block count mismatch");
     }
     context->PrepareEvalMod();
-    context->PrepareEvalSpecialFFT(static_cast<int>(config.num_slots));
+    context->PrepareEvalSpecialFFT(
+        static_cast<int>(config.num_slots), BootVariant::kImaginaryRemoving);
 
     for (const auto& weights : data.weight_blocks) {
       gate_transforms.push_back(std::make_unique<PreparedTransform>(
@@ -351,18 +399,28 @@ void ValidateRoutingFrontendLayout(const RoutingFrontendConfig& config) {
        destination < config.NumStage1Ciphertexts(); ++destination) {
     const auto cube =
         utils::ApplyPlain(BuildCubeMatrix(config, destination), scores);
-    const std::size_t first_expert = destination * config.stage1_rows;
-    const std::size_t last_expert =
-        std::min(first_expert + config.stage1_rows, config.num_experts);
-    for (std::size_t expert = first_expert; expert < last_expert; ++expert) {
-      const std::size_t local = expert - first_expert;
-      for (std::size_t token = 0; token < config.sequence_length; ++token) {
-        const std::size_t target =
-            local * config.stage1_rows * config.sequence_length + token;
-        const double expected =
-            static_cast<double>(expert * config.sequence_length + token + 1);
-        if (std::abs(cube[target].real() - expected) > 1e-12) {
-          throw std::runtime_error("Softmax-to-cube layout mismatch");
+    for (std::size_t local_block = 0;
+         local_block < config.Stage1LogicalBlockCount(destination);
+         ++local_block) {
+      const std::size_t global_block =
+          destination * config.Stage1BlocksPerCiphertext() + local_block;
+      const std::size_t first_expert =
+          global_block * config.Stage1BlockSize();
+      const std::size_t last_expert = std::min(
+          first_expert + config.Stage1BlockSize(), config.num_experts);
+      for (std::size_t expert = first_expert; expert < last_expert; ++expert) {
+        const std::size_t local_expert = expert - first_expert;
+        for (std::size_t token = 0; token < config.sequence_length; ++token) {
+          const std::size_t target =
+              local_block * config.Stage1BlockSlots() +
+              local_expert * config.Stage1BlockSize() *
+                  config.sequence_length +
+              token;
+          const double expected =
+              static_cast<double>(expert * config.sequence_length + token + 1);
+          if (std::abs(cube[target].real() - expected) > 1e-12) {
+            throw std::runtime_error("Softmax-to-cube layout mismatch");
+          }
         }
       }
     }

@@ -19,9 +19,10 @@
 #include <string>
 #include <vector>
 
-#include "dispatch.h"
-#include "dispatch_ccmm.h"
-#include "dispatch_naive.h"
+#include "dispatch/dispatch.h"
+#include "dispatch/dispatch_ccmm.h"
+#include "dispatch/dispatch_naive.h"
+#include "common/layout.h"
 #include "extension/BootParameter.h"
 #include "routing/routing.h"
 
@@ -268,11 +269,16 @@ SyntheticInputs MakeReferenceSyntheticInputs(const Config& config) {
       Assignment(config.num_experts, std::vector<int>(config.top_t, -1)),
       Embeddings(config.sequence_length,
                  std::vector<double>(config.hidden_size))};
-  for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+  const std::size_t active_experts =
+      config.num_experts_model == 0 ? config.num_experts
+                                    : config.num_experts_model;
+  const std::size_t active_top_t =
+      config.top_t_model == 0 ? config.top_t : config.top_t_model;
+  for (std::size_t expert = 0; expert < active_experts; ++expert) {
     std::vector<int> tokens(config.sequence_length);
     std::iota(tokens.begin(), tokens.end(), 0);
     std::shuffle(tokens.begin(), tokens.end(), generator);
-    for (std::size_t rank = 0; rank < config.top_t; ++rank) {
+    for (std::size_t rank = 0; rank < active_top_t; ++rank) {
       inputs.assignment[expert][rank] = tokens[rank];
     }
   }
@@ -287,7 +293,10 @@ std::vector<std::vector<double>> MakeScores(const Config& config) {
   std::uniform_real_distribution<double> distribution(0.0, 1.0);
   std::vector<std::vector<double>> scores(
       config.num_experts, std::vector<double>(config.sequence_length));
-  for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+  const std::size_t active_experts =
+      config.num_experts_model == 0 ? config.num_experts
+                                    : config.num_experts_model;
+  for (std::size_t expert = 0; expert < active_experts; ++expert) {
     for (std::size_t token = 0; token < config.sequence_length; ++token) {
       scores[expert][token] =
           distribution(generator) +
@@ -304,19 +313,30 @@ Assignment AssignmentFromScores(
       config.num_experts, std::vector<bool>(config.sequence_length, false));
   for (std::size_t token = 0; token < config.sequence_length; ++token) {
     std::vector<std::pair<double, std::size_t>> candidates;
-    for (std::size_t expert = 0; expert < config.num_experts; ++expert)
+    const std::size_t active_experts =
+        config.num_experts_model == 0 ? config.num_experts
+                                      : config.num_experts_model;
+    for (std::size_t expert = 0; expert < active_experts; ++expert)
       candidates.emplace_back(scores[expert][token], expert);
     std::sort(candidates.begin(), candidates.end(), std::greater<>());
-    for (std::size_t k = 0; k < config.top_k; ++k)
+    const std::size_t active_top_k =
+        config.top_k_model == 0 ? config.top_k : config.top_k_model;
+    for (std::size_t k = 0; k < active_top_k; ++k)
       topk[candidates[k].second][token] = true;
   }
-  for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+  const std::size_t active_experts =
+      config.num_experts_model == 0 ? config.num_experts
+                                    : config.num_experts_model;
+  const std::size_t active_top_t =
+      config.top_t_model == 0 ? config.top_t : config.top_t_model;
+  for (std::size_t expert = 0; expert < active_experts; ++expert) {
     std::vector<std::pair<double, int>> candidates;
     for (std::size_t token = 0; token < config.sequence_length; ++token)
       if (topk[expert][token])
         candidates.emplace_back(scores[expert][token], static_cast<int>(token));
     std::sort(candidates.begin(), candidates.end(), std::greater<>());
-    for (std::size_t rank = 0; rank < std::min(config.top_t, candidates.size());
+    for (std::size_t rank = 0;
+         rank < std::min(active_top_t, candidates.size());
          ++rank)
       result[expert][rank] = candidates[rank].second;
   }
@@ -357,6 +377,8 @@ Assignment DecodeRoutingAssignmentForVerification(
   Assignment assignment(config.num_experts, std::vector<int>(config.top_t, -1));
   for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
     for (std::size_t rank = 0; rank < config.top_t; ++rank) {
+      const std::size_t r_block = rank / config.block_size;
+      const std::size_t local_rank = rank % config.block_size;
       double best_value = 0.3;
       int best_token = -1;
       for (std::size_t token = 0; token < config.sequence_length; ++token) {
@@ -366,8 +388,9 @@ Assignment DecodeRoutingAssignmentForVerification(
         const std::size_t slot =
             local_block * config.CubeSlots() +
             expert * config.block_size * config.block_size +
-            rank * config.block_size + token % config.block_size;
-        const double value = decoded[mask_ct][slot].real();
+            local_rank * config.block_size + token % config.block_size;
+        const double value =
+            decoded[mask_ct * config.num_r_blocks + r_block][slot].real();
         if (value > best_value) {
           best_value = value;
           best_token = static_cast<int>(token);
@@ -403,6 +426,7 @@ struct ErrorStats {
   double rmse = 0.0;
   double max_abs = 0.0;
   double empty_max = 0.0;
+  double padding_max = 0.0;
   std::size_t support_mismatch = 0;
   bool finite = true;
 };
@@ -496,6 +520,12 @@ ErrorStats VerifyNaive(const Environment& env, const Config& config,
           stats.max_abs = std::max(stats.max_abs, std::abs(error));
           ++stats.checked;
         }
+      }
+      for (std::size_t dim = config.hidden_size;
+           dim < config.SequentialHiddenStride(); ++dim) {
+        ObserveActual(stats, values[dim].real());
+        stats.padding_max =
+            std::max(stats.padding_max, std::abs(values[dim].real()));
       }
       FinishRankSupport(stats, token >= 0, rank_max_abs);
     }
@@ -602,11 +632,13 @@ bool PrintStats(const std::string& name, const ErrorStats& stats,
                 std::size_t output_count) {
   const bool pass = stats.finite && stats.max_abs < kErrorLimit &&
                     stats.empty_max < kErrorLimit &&
+                    stats.padding_max < kErrorLimit &&
                     stats.support_mismatch == 0;
   std::cout << "[" << name << "] checked_values=" << stats.checked
             << " RMSE=" << std::scientific << stats.rmse
             << " max_abs_error=" << stats.max_abs
             << " empty_rank_max_abs=" << stats.empty_max
+            << " padding_max_abs=" << stats.padding_max
             << " nonzero_support_mismatch=" << stats.support_mismatch
             << " output_cts=" << output_count
             << " result=" << (pass ? "PASS" : "FAIL") << std::endl;
@@ -643,7 +675,11 @@ std::vector<Ct> MakeRoutingMasks(Environment& env, const Config& config,
   cheddar::moe::RoutingConfig routing_config;
   routing_config.sequence_length = config.sequence_length;
   routing_config.num_experts = config.num_experts;
-  routing_config.top_k = config.top_k;
+  routing_config.semantic_num_experts = config.num_experts_model;
+  routing_config.top_k =
+      config.top_k_model == 0 ? config.top_k : config.top_k_model;
+  routing_config.top_t_override =
+      config.top_t_model == 0 ? config.top_t : config.top_t_model;
   routing_config.capacity_factor_numerator = config.capacity_factor_numerator;
   routing_config.capacity_factor_denominator =
       config.capacity_factor_denominator;
@@ -651,10 +687,19 @@ std::vector<Ct> MakeRoutingMasks(Environment& env, const Config& config,
       routing_config.NumStage1Ciphertexts(),
       std::vector<Complex>(routing_config.num_slots, Complex{0.0, 0.0}));
   for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
+    const std::size_t logical_block =
+        expert / routing_config.Stage1BlockSize();
+    const std::size_t score_ct =
+        logical_block / routing_config.Stage1BlocksPerCiphertext();
+    const std::size_t local_block =
+        logical_block % routing_config.Stage1BlocksPerCiphertext();
+    const std::size_t local_expert =
+        expert % routing_config.Stage1BlockSize();
     for (std::size_t token = 0; token < config.sequence_length; ++token) {
-      packed[expert / routing_config.stage1_rows]
-            [(expert % routing_config.stage1_rows) *
-                 routing_config.stage1_rows * config.sequence_length +
+      packed[score_ct]
+            [local_block * routing_config.Stage1BlockSlots() +
+             local_expert * routing_config.Stage1BlockSize() *
+                 config.sequence_length +
              token] = scores[expert][token];
     }
   }
@@ -728,28 +773,9 @@ Options Parse(int argc, char** argv) {
     else if (arg == "--top-k")
       options.config.top_k = std::stoull(next());
     else if (arg == "--capacity-factor") {
-      const std::string value = next();
-      const auto dot = value.find('.');
-      if (dot == std::string::npos) {
-        options.config.capacity_factor_numerator = std::stoull(value);
-        options.config.capacity_factor_denominator = 1;
-      } else {
-        const std::string whole = value.substr(0, dot);
-        const std::string fraction = value.substr(dot + 1);
-        if (fraction.empty() || fraction.size() > 9) {
-          throw std::invalid_argument("Invalid --capacity-factor: " + value);
-        }
-        std::size_t denominator = 1;
-        for (std::size_t digit = 0; digit < fraction.size(); ++digit) {
-          denominator *= 10;
-        }
-        std::size_t numerator =
-            std::stoull(whole.empty() ? "0" : whole) * denominator +
-            std::stoull(fraction);
-        const std::size_t divisor = std::gcd(numerator, denominator);
-        options.config.capacity_factor_numerator = numerator / divisor;
-        options.config.capacity_factor_denominator = denominator / divisor;
-      }
+      const auto factor = cheddar::moe::ParseCapacityFactor(next());
+      options.config.capacity_factor_numerator = factor.numerator;
+      options.config.capacity_factor_denominator = factor.denominator;
     } else
       throw std::invalid_argument("Unknown argument: " + arg);
   }
@@ -760,6 +786,21 @@ Options Parse(int argc, char** argv) {
   if (options.runs == 0) {
     throw std::invalid_argument("--runs must be positive");
   }
+  const auto plan = cheddar::moe::PlanMoeLayout(
+      {.sequence_length = options.config.sequence_length,
+       .num_experts = options.config.num_experts,
+       .top_k = options.config.top_k,
+       .hidden_size = options.config.hidden_size,
+       .capacity_factor = {options.config.capacity_factor_numerator,
+                           options.config.capacity_factor_denominator}},
+      cheddar::moe::MoePaddingPolicy::kDispatchCombine);
+  options.config.num_experts_model = plan.num_experts_model;
+  options.config.top_k_model = plan.top_k_model;
+  options.config.top_t_model = plan.top_t_model;
+  options.config.hidden_size_model = plan.hidden_size_model;
+  options.config.num_experts = plan.num_experts_layout;
+  options.config.top_k = plan.top_k_layout;
+  options.config.top_t_override = plan.top_t_layout;
   options.config.Init();
   return options;
 }
@@ -800,11 +841,20 @@ int main(int argc, char** argv) {
   try {
     const Options options = Parse(argc, argv);
     cheddar::moe::ValidateDispatchLayouts(options.config);
-    std::cout << "Cheddar dispatch: T=" << options.config.sequence_length
-              << " E=" << options.config.num_experts
-              << " H=" << options.config.hidden_size
-              << " TopT=" << options.config.top_t
+    std::cout << "Cheddar dispatch: G_model="
+              << options.config.sequence_length
+              << " E_model=" << options.config.num_experts_model
+              << " E_layout=" << options.config.num_experts
+              << " K_model=" << options.config.top_k_model
+              << " K_layout=" << options.config.top_k
+              << " U_model=" << options.config.top_t_model
+              << " U_layout=" << options.config.top_t
+              << " D_model=" << options.config.hidden_size_model
+              << " D_layout=" << options.config.hidden_size
+              << " D_naive_stride="
+              << options.config.SequentialHiddenStride()
               << " block=" << options.config.block_size
+              << " rank_blocks=" << options.config.num_r_blocks
               << " mask_cts=" << options.config.num_mask_cts << std::endl;
     if (options.check_layout) {
       std::cout << "dispatch plaintext layout check: PASS" << std::endl;
@@ -924,7 +974,7 @@ int main(int argc, char** argv) {
     }
     return all_passed ? 0 : 1;
   } catch (const std::exception& error) {
-    std::cerr << "dispatch_matrix failed: " << error.what() << std::endl;
+    std::cerr << "test_dispatch failed: " << error.what() << std::endl;
     return 1;
   }
 }

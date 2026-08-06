@@ -45,8 +45,9 @@ StripedMatrix BuildPackedTranspose(const CombineConfig& config) {
 StripedMatrix BuildSequentialExtract(const CombineConfig& config) {
   utils::MatrixBuilder builder(static_cast<int>(config.num_slots));
   const std::size_t tokens_per_ct = config.NaiveTokensPerCiphertext();
+  const std::size_t hidden_stride = config.SequentialHiddenStride();
   for (std::size_t token = 0; token < tokens_per_ct; ++token) {
-    builder.Add(static_cast<int>(token * config.hidden_size),
+    builder.Add(static_cast<int>(token * hidden_stride),
                 static_cast<int>(token * config.block_size), 1.0);
   }
   return builder.Finish();
@@ -91,8 +92,9 @@ class NaiveCombine::Impl {
         config(std::move(config)),
         debug_handler(std::move(debug_handler)) {
     this->config.Validate();
+    hidden_stride = this->config.SequentialHiddenStride();
     tokens_per_ct = this->config.NaiveTokensPerCiphertext();
-    if (!IsPowerOfTwo(tokens_per_ct) ||
+    if (tokens_per_ct == 0 || !IsPowerOfTwo(tokens_per_ct) ||
         this->config.block_size % tokens_per_ct != 0) {
       throw std::invalid_argument(
           "NaiveCombine has incompatible sequential expert layout");
@@ -140,7 +142,7 @@ class NaiveCombine::Impl {
         }
       }
     }
-    for (std::size_t step = 1; step < config.hidden_size; step *= 2) {
+    for (std::size_t step = 1; step < hidden_stride; step *= 2) {
       request.AddRequest(NormalizeRotation(
                              config.num_slots, -static_cast<long long>(step)),
                          ExpertLevel());
@@ -149,7 +151,7 @@ class NaiveCombine::Impl {
       request.AddRequest(
           NormalizeRotation(
               config.num_slots,
-              -static_cast<long long>(config.hidden_size * step)),
+              -static_cast<long long>(hidden_stride * step)),
           ExpertLevel());
     }
     interface.PrepareRotationKey(request);
@@ -237,7 +239,7 @@ class NaiveCombine::Impl {
               extract->Evaluate(context, score, source,
                                 interface.GetEvkMap());
             }
-            for (std::size_t step = 1; step < config.hidden_size; step *= 2) {
+            for (std::size_t step = 1; step < hidden_stride; step *= 2) {
               Ct rotated = RotateOrCopy(
                   score, NormalizeRotation(config.num_slots,
                                            -static_cast<long long>(step)));
@@ -258,7 +260,7 @@ class NaiveCombine::Impl {
                   expert_replicated,
                   NormalizeRotation(
                       config.num_slots,
-                      -static_cast<long long>(config.hidden_size * step)));
+                      -static_cast<long long>(hidden_stride * step)));
               Ct sum;
               context->Add(sum, expert_replicated, rotated);
               expert_replicated = std::move(sum);
@@ -284,6 +286,7 @@ class NaiveCombine::Impl {
   CombineDebugHandler debug_handler;
   std::unique_ptr<utils::PreparedTransform> transpose;
   std::unique_ptr<utils::PreparedTransform> extract;
+  std::size_t hidden_stride = 0;
   std::size_t tokens_per_ct = 0;
   std::size_t token_cts_per_block = 0;
   int score_level = -1;

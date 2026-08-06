@@ -14,6 +14,7 @@ namespace cheddar::moe {
 
 struct SoftmaxConfig {
   std::size_t num_experts = 8;
+  std::size_t semantic_num_experts = 0;
   std::size_t num_slots = 1U << 15;
   int exp_degree = 15;
   int goldschmidt_iterations = 10;
@@ -28,6 +29,7 @@ struct SoftmaxConfig {
   double prior_variance = 1.0;
 
   std::size_t GroupStride() const;
+  std::size_t SemanticExperts() const;
   void Validate() const;
 };
 

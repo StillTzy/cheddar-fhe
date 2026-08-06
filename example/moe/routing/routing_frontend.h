@@ -15,17 +15,24 @@ namespace cheddar::moe {
 struct RoutingFrontendConfig {
   std::size_t input_dim = 768;
   std::size_t num_experts = 8;
+  std::size_t semantic_num_experts = 0;
   std::size_t sequence_length = 128;
   std::size_t top_k = 1;
   std::size_t capacity_factor_numerator = 2;
   std::size_t capacity_factor_denominator = 1;
   std::size_t num_slots = 1U << 15;
-  std::size_t stage1_rows = 16;
+  std::size_t stage1_rows = 0;
   int gate_input_level = 5;
 
   std::size_t GateGroupStride() const;
   std::size_t GateDimsPerCiphertext() const;
   std::size_t NumGateInputCiphertexts() const;
+  std::size_t SemanticExperts() const;
+  std::size_t Stage1BlockSize() const;
+  std::size_t Stage1BlockSlots() const;
+  std::size_t Stage1BlocksPerCiphertext() const;
+  std::size_t NumStage1Blocks() const;
+  std::size_t Stage1LogicalBlockCount(std::size_t ciphertext) const;
   std::size_t NumStage1Ciphertexts() const;
   void Validate() const;
 };

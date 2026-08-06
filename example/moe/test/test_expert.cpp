@@ -17,9 +17,9 @@
 #include "UserInterface.h"
 #include "extension/BootContext.h"
 #include "extension/BootParameter.h"
-#include "expert.h"
-#include "gelu.h"
-#include "swiglu.h"
+#include "expert/expert.h"
+#include "expert/gelu.h"
+#include "expert/swiglu.h"
 
 namespace {
 
@@ -306,6 +306,7 @@ int main(int argc, char** argv) {
               << " hidden_cts=" << config.HiddenCiphertexts()
               << " output_cts=" << config.OutputCiphertexts()
               << " degree=" << config.polynomial_degree
+              << " activation_range=" << config.activation_range
               << " input_level=" << input_level << std::endl;
     cheddar::moe::ValidateExpertLayout(config);
     std::cout << "[Layout] expert=PASS" << std::endl;
@@ -323,6 +324,10 @@ int main(int argc, char** argv) {
           cheddar::moe::UnpackPlain(config, data.packed_inputs, config.input_dim);
       const auto plain_w1 = cheddar::moe::ApplyLinearPlain(
           config, plain_input, data.w1, config.hidden_dim);
+      auto plain_boot = plain_w1;
+      for (auto& dimension : plain_boot) {
+        for (double& value : dimension) value /= config.activation_range;
+      }
       const auto plain_activation = ApplyActivation(plain_w1, true);
       const auto plain_output = cheddar::moe::ApplyLinearPlain(
           config, plain_activation, data.w2, config.output_dim);
@@ -331,10 +336,10 @@ int main(int argc, char** argv) {
       expert.Prepare(data, input_level);
       PrintKeys(expert.RotationRequests());
       GeluResult result = expert.Evaluate(inputs);
-      const auto w1 = Compare(environment, config, result.w1_output, plain_w1,
+      const auto w1 = Compare(environment, config, result.w1_output, plain_boot,
                               config.hidden_dim);
       const auto boot = Compare(environment, config, result.boot_output,
-                                plain_w1, config.hidden_dim);
+                                plain_boot, config.hidden_dim);
       const auto activated = Compare(environment, config,
                                      result.activation_output,
                                      plain_activation, config.hidden_dim);
@@ -379,6 +384,10 @@ int main(int argc, char** argv) {
           config, plain_input, data.up1, config.hidden_dim);
       const auto plain_up2 = cheddar::moe::ApplyLinearPlain(
           config, plain_input, data.up2, config.hidden_dim);
+      auto plain_up1_boot = plain_up1;
+      for (auto& dimension : plain_up1_boot) {
+        for (double& value : dimension) value /= config.activation_range;
+      }
       const auto plain_activation = ApplyActivation(plain_up1, false);
       auto plain_gate = plain_activation;
       for (std::size_t dimension = 0; dimension < config.hidden_dim;
@@ -395,11 +404,11 @@ int main(int argc, char** argv) {
       PrintKeys(expert.RotationRequests());
       SwiGluResult result = expert.Evaluate(inputs);
       const auto up1 = Compare(environment, config, result.up1_output,
-                               plain_up1, config.hidden_dim);
+                               plain_up1_boot, config.hidden_dim);
       const auto up2 = Compare(environment, config, result.up2_output,
                                plain_up2, config.hidden_dim);
       const auto up1_boot = Compare(environment, config,
-                                    result.up1_boot_output, plain_up1,
+                                    result.up1_boot_output, plain_up1_boot,
                                     config.hidden_dim);
       const auto up2_boot = Compare(environment, config,
                                     result.up2_boot_output, plain_up2,
@@ -457,7 +466,7 @@ int main(int argc, char** argv) {
               << " (source harness has no numerical threshold)" << std::endl;
     return pass ? 0 : 1;
   } catch (const std::exception& error) {
-    std::cerr << "expert_matrix failed: " << error.what() << std::endl;
+    std::cerr << "test_expert failed: " << error.what() << std::endl;
     return 1;
   }
 }

@@ -6,30 +6,14 @@
 #include <string>
 #include <utility>
 
+#include "common/layout.h"
 #include "common/utils.h"
 
 namespace cheddar::moe {
 namespace {
 
-std::size_t CeilDiv(std::size_t value, std::size_t divisor) {
-  return (value + divisor - 1) / divisor;
-}
-
-bool IsPowerOfTwo(std::size_t value) {
-  return value != 0 && (value & (value - 1)) == 0;
-}
-
-std::size_t FloorPowerOfTwo(std::size_t value) {
-  if (value == 0) return 0;
-  std::size_t result = 1;
-  while (result <= value / 2) result *= 2;
-  return result;
-}
-
 std::size_t DeriveBlockSize(std::size_t slots, std::size_t experts) {
-  const auto bound = static_cast<std::size_t>(
-      std::floor(std::sqrt(static_cast<double>(slots / experts))));
-  return FloorPowerOfTwo(bound);
+  return FloorPowerOfTwoSqrt(slots, experts, "Combine block");
 }
 
 int NormalizeRotation(std::size_t slots, long long rotation) {
@@ -102,23 +86,34 @@ void ValidateScoreMetadata(const BootContext<RoutingWord>& context,
 void CombineConfig::Init() {
   if (sequence_length == 0 || num_experts == 0 || hidden_size == 0 ||
       top_k == 0 || capacity_factor_numerator == 0 ||
-      capacity_factor_denominator == 0 || num_slots == 0 ||
-      stage1_rows == 0) {
+      capacity_factor_denominator == 0 || num_slots == 0) {
     throw std::invalid_argument("CombineConfig values must be positive");
   }
-  top_t = top_k * capacity_factor_numerator * sequence_length /
-          (capacity_factor_denominator * num_experts);
+  top_t = top_t_override == 0
+              ? ComputeCapacity(top_k, sequence_length, num_experts,
+                                {capacity_factor_numerator,
+                                 capacity_factor_denominator})
+                    .quotient
+              : top_t_override;
+  if (top_t == 0) {
+    throw std::invalid_argument("CombineConfig derived zero TopT");
+  }
   block_size = DeriveBlockSize(num_slots, num_experts);
   num_c_blocks = CeilDiv(sequence_length, block_size);
   num_r_blocks = CeilDiv(top_t, block_size);
-  mask_blocks_per_ct =
-      num_slots / (num_experts * block_size * block_size);
+  const std::size_t cube_slots = CheckedMultiply(
+      CheckedMultiply(num_experts, block_size, "Combine cube footprint"),
+      block_size, "Combine cube footprint");
+  if (cube_slots > num_slots) {
+    throw std::invalid_argument("Combine cube footprint exceeds num_slots");
+  }
+  mask_blocks_per_ct = num_slots / cube_slots;
   num_mask_cts = CeilDiv(num_c_blocks, mask_blocks_per_ct);
   dims_per_expert_ct = num_slots / top_t;
   num_expert_cts = CeilDiv(hidden_size, dims_per_expert_ct);
   output_dims_per_ct = num_slots / sequence_length;
   num_output_cts = CeilDiv(hidden_size, output_dims_per_ct);
-  num_stage1_blocks = CeilDiv(num_experts, stage1_rows);
+  num_stage1_blocks = CeilDiv(num_experts, Stage1BlockSize());
   stage1_blocks_per_ct = num_slots / Stage1BlockSlots();
   num_stage1_cts = CeilDiv(num_stage1_blocks, stage1_blocks_per_ct);
   Validate();
@@ -126,16 +121,15 @@ void CombineConfig::Init() {
 
 void CombineConfig::Validate() const {
   if (!IsPowerOfTwo(sequence_length) || !IsPowerOfTwo(num_experts) ||
-      !IsPowerOfTwo(hidden_size) || !IsPowerOfTwo(top_t) ||
-      !IsPowerOfTwo(block_size) || !IsPowerOfTwo(stage1_rows)) {
+      !IsPowerOfTwo(top_t) || !IsPowerOfTwo(block_size) ||
+      !IsPowerOfTwo(Stage1BlockSize())) {
     throw std::invalid_argument(
-        "Combine requires power-of-two sequence, expert, hidden, TopT, "
-        "block, and Stage-1 row sizes");
+        "Combine physical sequence, expert, TopT, block, and Stage-1 sizes "
+        "must be powers of two");
   }
   if (top_t == 0 || block_size == 0 || mask_blocks_per_ct == 0 ||
       stage1_blocks_per_ct == 0 || num_slots % sequence_length != 0 ||
-      num_slots % top_t != 0 || sequence_length % block_size != 0 ||
-      top_t % block_size != 0 || num_r_blocks != 1 ||
+      num_slots % top_t != 0 ||
       dims_per_expert_ct % block_size != 0 ||
       output_dims_per_ct % block_size != 0 ||
       dims_per_expert_ct % output_dims_per_ct != 0) {
@@ -147,8 +141,17 @@ void CombineConfig::Validate() const {
   }
 }
 
+std::size_t CombineConfig::Stage1BlockSize() const {
+  return stage1_rows == 0
+             ? FloorPowerOfTwoSqrt(num_slots, sequence_length,
+                                   "Combine Stage-1 block")
+             : stage1_rows;
+}
+
 std::size_t CombineConfig::CubeSlots() const {
-  return num_experts * block_size * block_size;
+  return CheckedMultiply(
+      CheckedMultiply(num_experts, block_size, "Combine cube footprint"),
+      block_size, "Combine cube footprint");
 }
 
 std::size_t CombineConfig::MaskLogicalBlockCount(std::size_t mask_ct) const {
@@ -159,7 +162,10 @@ std::size_t CombineConfig::MaskLogicalBlockCount(std::size_t mask_ct) const {
 }
 
 std::size_t CombineConfig::Stage1BlockSlots() const {
-  return stage1_rows * stage1_rows * sequence_length;
+  return CheckedMultiply(
+      CheckedMultiply(Stage1BlockSize(), Stage1BlockSize(),
+                      "Combine Stage-1 footprint"),
+      sequence_length, "Combine Stage-1 footprint");
 }
 
 std::size_t CombineConfig::Stage1LogicalBlockCount(
@@ -170,12 +176,21 @@ std::size_t CombineConfig::Stage1LogicalBlockCount(
              : std::min(stage1_blocks_per_ct, num_stage1_blocks - first);
 }
 
+std::size_t CombineConfig::SequentialHiddenStride() const {
+  return NextPowerOfTwo(hidden_size, "Combine sequential hidden stride");
+}
+
 std::size_t CombineConfig::NaiveTokensPerCiphertext() const {
-  return num_slots / hidden_size;
+  return num_slots / SequentialHiddenStride();
 }
 
 std::size_t CombineConfig::NumNaiveOutputCiphertexts() const {
-  return CeilDiv(sequence_length, NaiveTokensPerCiphertext());
+  const std::size_t tokens_per_ct = NaiveTokensPerCiphertext();
+  if (tokens_per_ct == 0) {
+    throw std::invalid_argument(
+        "Combine sequential hidden stride exceeds num_slots");
+  }
+  return CeilDiv(sequence_length, tokens_per_ct);
 }
 
 class RotAccCombine::Impl {
@@ -240,6 +255,13 @@ class RotAccCombine::Impl {
     const std::size_t period = config.block_size * config.block_size;
     for (std::size_t expert = 1; expert < config.num_experts; ++expert) {
       request.AddRequest(static_cast<int>(expert * period), transpose_level);
+    }
+    for (std::size_t r_block = 1; r_block < config.num_r_blocks; ++r_block) {
+      request.AddRequest(
+          NormalizeRotation(
+              config.num_slots,
+              -static_cast<long long>(r_block * config.block_size)),
+          ExpertLevel());
     }
     for (std::size_t step = 1; step < config.dims_per_expert_ct; step *= 2) {
       request.AddRequest(NormalizeRotation(

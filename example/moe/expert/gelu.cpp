@@ -60,23 +60,28 @@ class GeluExpert::Impl {
     if (level < 1) throw std::invalid_argument("GELU input level is invalid");
     input_level = level;
     context->PrepareEvalMod();
-    context->PrepareEvalSpecialFFT(static_cast<int>(config.num_slots));
+    context->PrepareEvalSpecialFFT(
+        static_cast<int>(config.num_slots), BootVariant::kImaginaryRemoving);
     const int fresh_level = context->boot_param_.GetEndLevel();
     const double fresh_scale = context->param_.GetScale(fresh_level);
+    const double activation_range = config.activation_range;
     const auto coefficients = utils::ChebyshevCoefficients(
         config.polynomial_degree, -1.0, 1.0,
-        [](double value) {
-          return 0.5 * value *
-                 (1.0 + std::erf(value / std::sqrt(2.0)));
+        [activation_range](double value) {
+          const double original = activation_range * value;
+          return 0.5 * original *
+                 (1.0 + std::erf(original / std::sqrt(2.0)));
         });
     activation = std::make_unique<EvalPoly<Word>>(
         coefficients, fresh_level, fresh_scale, fresh_scale, true,
         /*preserve_degree=*/true);
     activation->Compile(context);
 
+    auto normalized_w1 = data.w1;
+    ScaleLinearWeights(normalized_w1, 1.0 / activation_range);
     w1 = std::make_unique<StreamingLinear>(
         context, interface, config, config.input_dim, config.hidden_dim,
-        data.w1, input_level);
+        std::move(normalized_w1), input_level);
     const int activation_level = fresh_level - 7;
     w2 = std::make_unique<StreamingLinear>(
         context, interface, config, config.hidden_dim, config.output_dim,

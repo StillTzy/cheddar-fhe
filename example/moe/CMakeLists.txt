@@ -1,4 +1,5 @@
 set(MOE_COMMON_SOURCES
+  common/layout.cpp
   common/utils.cpp
 )
 
@@ -15,93 +16,74 @@ set(MOE_EXPERT_SOURCES
   expert/swiglu.cpp
 )
 
-# Compatibility target for the original artifact executable name.
-add_executable(routing_matrix
+add_executable(test_routing
   ${MOE_COMMON_SOURCES}
   ${MOE_ROUTING_SOURCES}
-  routing/routing_matrix.cpp
+  test/test_routing.cpp
 )
 
-# Canonical name for the cube-encoding comparison-reuse implementation.
-add_executable(routing_comparison_reuse
-  ${MOE_COMMON_SOURCES}
-  ${MOE_ROUTING_SOURCES}
-  routing/routing_matrix.cpp
-)
-
-add_executable(routing_bitonic
+add_executable(test_routing_bitonic
   ${MOE_COMMON_SOURCES}
   routing/composite_sign.cpp
   routing/routing_bitonic.cpp
-  routing/routing_bitonic_matrix.cpp
+  test/test_routing_bitonic.cpp
 )
 
-add_executable(routing_ranking_independent
+add_executable(test_routing_ranking_independent
   ${MOE_COMMON_SOURCES}
   routing/composite_sign.cpp
   routing/routing_naiveblocked.cpp
-  routing/routing_naiveblocked_matrix.cpp
+  test/test_routing_ranking_independent.cpp
 )
 
-# Compatibility executable for the source-library name.  The canonical
-# method name in Cheddar is ranking-independent.
-add_executable(routing_naiveblocked
-  ${MOE_COMMON_SOURCES}
-  routing/composite_sign.cpp
-  routing/routing_naiveblocked.cpp
-  routing/routing_naiveblocked_matrix.cpp
-)
-
-add_executable(softmax_matrix
+add_executable(test_softmax
   ${MOE_COMMON_SOURCES}
   ${MOE_ROUTING_SOURCES}
-  routing/softmax_matrix.cpp
+  test/test_softmax.cpp
 )
 
-add_executable(expert_matrix
+add_executable(test_expert
   ${MOE_COMMON_SOURCES}
   ${MOE_EXPERT_SOURCES}
-  expert/expert_matrix.cpp
+  test/test_expert.cpp
 )
 
-add_executable(expert_pipeline_matrix
+add_executable(test_expert_pipeline
   ${MOE_COMMON_SOURCES}
   ${MOE_EXPERT_SOURCES}
   dispatch/dispatch.cpp
   combine/combine.cpp
-  expert/expert_pipeline_matrix.cpp
+  test/test_expert_pipeline.cpp
 )
 
-add_executable(dispatch_matrix
+add_executable(test_dispatch
   ${MOE_COMMON_SOURCES}
   ${MOE_ROUTING_SOURCES}
   dispatch/dispatch.cpp
   dispatch/dispatch_naive.cpp
   dispatch/dispatch_ccmm.cpp
-  dispatch/dispatch_matrix.cpp
+  test/test_dispatch.cpp
 )
 
-add_executable(combine_matrix
+add_executable(test_combine
   ${MOE_COMMON_SOURCES}
   ${MOE_ROUTING_SOURCES}
   combine/combine.cpp
   combine/combine_naive.cpp
   combine/combine_ccmm.cpp
   combine/combine_dense.cpp
-  combine/combine_matrix.cpp
+  test/test_combine.cpp
 )
 
 foreach(target
-    routing_matrix
-    routing_comparison_reuse
-    routing_bitonic
-    routing_ranking_independent
-    routing_naiveblocked
-    softmax_matrix
-    expert_matrix
-    expert_pipeline_matrix
-    dispatch_matrix
-    combine_matrix)
+    test_routing
+    test_routing_bitonic
+    test_routing_ranking_independent
+    test_softmax
+    test_expert
+    test_expert_pipeline
+    test_dispatch
+    test_combine)
   target_include_directories(${target} PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
   )

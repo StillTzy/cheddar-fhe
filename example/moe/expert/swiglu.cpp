@@ -63,20 +63,27 @@ class SwiGluExpert::Impl {
     if (level < 1) throw std::invalid_argument("SwiGLU input level is invalid");
     input_level = level;
     context->PrepareEvalMod();
-    context->PrepareEvalSpecialFFT(static_cast<int>(config.num_slots));
+    context->PrepareEvalSpecialFFT(
+        static_cast<int>(config.num_slots), BootVariant::kImaginaryRemoving);
     const int fresh_level = context->boot_param_.GetEndLevel();
     const double fresh_scale = context->param_.GetScale(fresh_level);
+    const double activation_range = config.activation_range;
     const auto coefficients = utils::ChebyshevCoefficients(
         config.polynomial_degree, -1.0, 1.0,
-        [](double value) { return value / (1.0 + std::exp(-value)); });
+        [activation_range](double value) {
+          const double original = activation_range * value;
+          return original / (1.0 + std::exp(-original));
+        });
     activation = std::make_unique<EvalPoly<Word>>(
         coefficients, fresh_level, fresh_scale, fresh_scale, true,
         /*preserve_degree=*/true);
     activation->Compile(context);
 
+    auto normalized_up1 = data.up1;
+    ScaleLinearWeights(normalized_up1, 1.0 / activation_range);
     up1 = std::make_unique<StreamingLinear>(
         context, interface, config, config.input_dim, config.hidden_dim,
-        data.up1, input_level);
+        std::move(normalized_up1), input_level);
     up2 = std::make_unique<StreamingLinear>(
         context, interface, config, config.input_dim, config.hidden_dim,
         data.up2, input_level);

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -53,12 +54,14 @@ class CkksOps {
   CkksOps(ConstContextPtr<Word> context,
           const UserInterface<Word>& interface);
 
-  void AddScalar(Ct& value, double scalar) const;
-  void AddVector(Ct& value, const std::vector<Complex>& message) const;
+  void PrepareLevelDownConstants(int maximum_level);
+  void AddScalar(Ct& value, const Constant<Word>& encoded) const;
+  void AddVector(Ct& value, const Plaintext<Word>& encoded) const;
   void Negate(Ct& value) const;
-  void MultiplyScalarAndRescale(Ct& value, double scalar) const;
+  void MultiplyScalarAndRescale(Ct& value,
+                                const Constant<Word>& encoded) const;
   void MultiplyPlainAndRescale(Ct& value,
-                               const std::vector<Complex>& message) const;
+                               const Plaintext<Word>& encoded) const;
   void LevelDownInplace(Ct& value, int target_level) const;
   void Accumulate(Ct& accumulator, std::uint8_t& initialized,
                   Ct contribution) const;
@@ -72,6 +75,7 @@ class CkksOps {
  private:
   ConstContextPtr<Word> context_;
   const UserInterface<Word>& interface_;
+  std::map<int, Constant<Word>> level_down_constants_;
 };
 
 std::vector<Complex> ApplyPlain(const StripedMatrix& matrix,

@@ -67,12 +67,13 @@ class DenseCombine::Impl {
   void Prepare(const std::vector<Ct>& stage1_selected_scores) {
     ValidateSelectedScores(*context, config, stage1_selected_scores);
     score_level = utils::Level(*context, stage1_selected_scores.front());
-    expert_masks.resize(config.stage1_rows);
-    for (std::size_t local_expert = 0; local_expert < config.stage1_rows;
+    expert_masks.resize(config.Stage1BlockSize());
+    for (std::size_t local_expert = 0;
+         local_expert < config.Stage1BlockSize();
          ++local_expert) {
       std::vector<Complex> mask(config.num_slots, Complex{0.0, 0.0});
       const std::size_t base =
-          local_expert * config.stage1_rows * config.sequence_length;
+          local_expert * config.Stage1BlockSize() * config.sequence_length;
       std::fill_n(mask.begin() + base, config.sequence_length,
                   Complex{1.0, 0.0});
       context->encoder_.Encode(
@@ -85,8 +86,10 @@ class DenseCombine::Impl {
       request.AddRequest(static_cast<int>(local * config.Stage1BlockSlots()),
                          score_level);
     }
-    const std::size_t layer_span = config.stage1_rows * config.sequence_length;
-    for (std::size_t local_expert = 1; local_expert < config.stage1_rows;
+    const std::size_t layer_span =
+        config.Stage1BlockSize() * config.sequence_length;
+    for (std::size_t local_expert = 1;
+         local_expert < config.Stage1BlockSize();
          ++local_expert) {
       request.AddRequest(static_cast<int>(local_expert * layer_span),
                          score_level - 1);
@@ -133,11 +136,12 @@ class DenseCombine::Impl {
 
     std::vector<Ct> output(config.num_output_cts);
     std::vector<std::uint8_t> initialized(config.num_output_cts, 0);
-    const std::size_t layer_span = config.stage1_rows * config.sequence_length;
+    const std::size_t layer_span =
+        config.Stage1BlockSize() * config.sequence_length;
     utils::CkksOps ops(context, interface);
     for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
-      const std::size_t logical_block = expert / config.stage1_rows;
-      const std::size_t local_expert = expert % config.stage1_rows;
+      const std::size_t logical_block = expert / config.Stage1BlockSize();
+      const std::size_t local_expert = expert % config.Stage1BlockSize();
       const std::size_t score_ct = logical_block / config.stage1_blocks_per_ct;
       const std::size_t local_block =
           logical_block % config.stage1_blocks_per_ct;

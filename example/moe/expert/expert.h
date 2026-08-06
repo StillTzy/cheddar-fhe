@@ -19,6 +19,9 @@ struct ExpertConfig {
   std::size_t batch_size = 64;
   std::size_t num_slots = 1U << 15;
   int polynomial_degree = 127;
+  // Activation polynomials are evaluated on a normalized ciphertext in
+  // [-1, 1] and approximate f(activation_range * x).
+  double activation_range = 8.0;
 
   std::size_t DimsPerCiphertext() const;
   std::size_t InputCiphertexts() const;
@@ -35,6 +38,7 @@ LinearWeights GenerateLinearWeights(std::size_t output_dim,
                                     std::size_t input_dim,
                                     std::size_t dims_per_ciphertext,
                                     std::mt19937& generator);
+void ScaleLinearWeights(LinearWeights& weights, double factor);
 std::vector<std::vector<Complex>> GenerateExpertInputs(
     const ExpertConfig& config, std::mt19937& generator);
 
