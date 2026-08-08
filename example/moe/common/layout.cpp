@@ -157,6 +157,48 @@ std::size_t FloorPowerOfTwoSqrt(std::size_t numerator,
   return result;
 }
 
+std::pair<std::size_t, std::size_t> GroupedLanePlan::Locate(
+    std::size_t logical_lane) const {
+  if (logical_lane >= logical_lanes || lanes_per_group == 0) {
+    throw std::out_of_range("grouped logical lane out of range");
+  }
+  return {logical_lane / lanes_per_group,
+          logical_lane % lanes_per_group};
+}
+
+std::size_t GroupedLanePlan::LogicalLane(
+    std::size_t group, std::size_t lane_in_group) const {
+  if (group >= num_groups || lane_in_group >= GroupLaneCount(group)) {
+    throw std::out_of_range("grouped physical lane out of range");
+  }
+  return group * lanes_per_group + lane_in_group;
+}
+
+std::size_t GroupedLanePlan::GroupLaneCount(std::size_t group) const {
+  if (group >= num_groups) {
+    throw std::out_of_range("lane group out of range");
+  }
+  const std::size_t first = group * lanes_per_group;
+  if (first >= logical_lanes) return 0;
+  return std::min(lanes_per_group, logical_lanes - first);
+}
+
+GroupedLanePlan PlanGroupedLanes(std::size_t logical_lanes,
+                                 std::size_t physical_lanes,
+                                 const char* context) {
+  if (logical_lanes == 0 || physical_lanes == 0) {
+    throw std::invalid_argument(std::string(context == nullptr ? "lane plan"
+                                                                : context) +
+                                " lane counts must be positive");
+  }
+  GroupedLanePlan result;
+  result.logical_lanes = logical_lanes;
+  result.physical_lanes = physical_lanes;
+  result.lanes_per_group = std::min(logical_lanes, physical_lanes);
+  result.num_groups = CeilDiv(logical_lanes, result.lanes_per_group);
+  return result;
+}
+
 MoeLayoutPlan PlanMoeLayout(const SemanticMoeShape& shape,
                             MoePaddingPolicy policy) {
   if (shape.sequence_length == 0 || shape.num_experts == 0 ||

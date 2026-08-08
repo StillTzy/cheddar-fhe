@@ -9,10 +9,11 @@ namespace {
 using cheddar::moe::DispatchConfig;
 
 DispatchConfig MakeConfig(std::size_t experts, std::size_t top_k = 0,
-                          std::size_t hidden_size = 2048) {
+                          std::size_t hidden_size = 2048,
+                          std::size_t sequence_length = 128) {
   if (top_k == 0) top_k = experts == 64 ? 4 : 2;
   const auto plan = cheddar::moe::PlanMoeLayout(
-      {.sequence_length = 128,
+      {.sequence_length = sequence_length,
        .num_experts = experts,
        .top_k = top_k,
        .hidden_size = hidden_size,
@@ -23,6 +24,7 @@ DispatchConfig MakeConfig(std::size_t experts, std::size_t top_k = 0,
   config.top_k_model = plan.top_k_model;
   config.top_t_model = plan.top_t_model;
   config.hidden_size_model = plan.hidden_size_model;
+  config.sequence_length = plan.sequence_length_layout;
   config.num_experts = plan.num_experts_layout;
   config.top_k = plan.top_k_layout;
   config.top_t_override = plan.top_t_layout;
@@ -215,6 +217,82 @@ TEST(DispatchLayout, StructuredNaiveOffsetsPreserveExtractWindow) {
         }
       }
     }
+  }
+}
+
+TEST(DispatchLayout, CCMMGroupedLanesCoverSmallSequenceLayouts) {
+  struct Expected {
+    std::size_t sequence_length;
+    std::size_t dispatch_lanes_per_group;
+    std::size_t dispatch_groups;
+    std::size_t combine_logical_lanes;
+    std::size_t combine_groups;
+  };
+  for (const auto expected :
+       {Expected{32, 2, 4, 512, 4}, Expected{64, 4, 2, 256, 2},
+        Expected{128, 8, 1, 128, 1}}) {
+    const auto config =
+        MakeConfig(64, 4, 2048, expected.sequence_length);
+    const auto dispatch = cheddar::moe::PlanGroupedLanes(
+        config.token_cts_per_expert_ct, config.num_c_blocks,
+        "dispatch layout test");
+    EXPECT_EQ(dispatch.lanes_per_group,
+              expected.dispatch_lanes_per_group);
+    EXPECT_EQ(dispatch.num_groups, expected.dispatch_groups);
+    std::vector<std::uint8_t> dispatch_seen(dispatch.logical_lanes, 0);
+    const std::size_t period = config.block_size * config.block_size;
+    const std::size_t dimension_blocks =
+        config.dims_per_ct / config.block_size;
+    for (std::size_t logical_lane = 0;
+         logical_lane < dispatch.logical_lanes; ++logical_lane) {
+      const auto [group, lane_in_group] = dispatch.Locate(logical_lane);
+      EXPECT_LT(lane_in_group, config.num_c_blocks);
+      EXPECT_EQ(dispatch.LogicalLane(group, lane_in_group), logical_lane);
+      EXPECT_EQ(dispatch_seen[logical_lane]++, 0U);
+      for (std::size_t dimension_block = 0;
+           dimension_block < dimension_blocks; ++dimension_block) {
+        const std::size_t physical_lane =
+            dimension_block * config.num_c_blocks + lane_in_group;
+        EXPECT_LT(physical_lane * period + period - 1, config.num_slots);
+      }
+    }
+    for (const auto count : dispatch_seen) EXPECT_EQ(count, 1U);
+
+    const auto combine = cheddar::moe::PlanGroupedLanes(
+        config.dims_per_expert_ct / config.block_size,
+        config.num_slots / period, "combine layout test");
+    EXPECT_EQ(combine.logical_lanes, expected.combine_logical_lanes);
+    EXPECT_EQ(combine.physical_lanes, 128U);
+    EXPECT_EQ(combine.lanes_per_group, 128U);
+    EXPECT_EQ(combine.num_groups, expected.combine_groups);
+    std::vector<std::uint8_t> combine_seen(combine.logical_lanes, 0);
+    for (std::size_t logical_lane = 0;
+         logical_lane < combine.logical_lanes; ++logical_lane) {
+      const auto [group, lane_in_group] = combine.Locate(logical_lane);
+      EXPECT_LT(lane_in_group, combine.physical_lanes);
+      EXPECT_EQ(combine.LogicalLane(group, lane_in_group), logical_lane);
+      EXPECT_EQ(combine_seen[logical_lane]++, 0U);
+      EXPECT_LT(lane_in_group * period + period - 1, config.num_slots);
+    }
+    for (const auto count : combine_seen) EXPECT_EQ(count, 1U);
+
+    const std::size_t output_dimension_blocks =
+        (config.num_slots / config.sequence_length) / config.block_size;
+    std::vector<std::uint8_t> output_block_seen(combine.logical_lanes, 0);
+    for (std::size_t group = 0; group < combine.num_groups; ++group) {
+      ASSERT_EQ(combine.GroupLaneCount(group) % output_dimension_blocks, 0U);
+      for (std::size_t local = 0;
+           local < combine.GroupLaneCount(group) / output_dimension_blocks;
+           ++local) {
+        const std::size_t first = group * combine.lanes_per_group +
+                                  local * output_dimension_blocks;
+        for (std::size_t offset = 0; offset < output_dimension_blocks;
+             ++offset) {
+          EXPECT_EQ(output_block_seen[first + offset]++, 0U);
+        }
+      }
+    }
+    for (const auto count : output_block_seen) EXPECT_EQ(count, 1U);
   }
 }
 

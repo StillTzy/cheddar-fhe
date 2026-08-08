@@ -1,5 +1,6 @@
 #include "combine_ccmm.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <iomanip>
@@ -10,6 +11,7 @@
 
 #include "extension/UnscaledLinearTransform.h"
 #include "extension/jiang/JiangColumnPacking.h"
+#include "common/layout.h"
 #include "common/utils.h"
 
 namespace cheddar::moe {
@@ -63,18 +65,25 @@ StripedMatrix BuildPackedScoresToSigma(const CombineConfig& config) {
 }
 
 StripedMatrix BuildExpertToTau(const CombineConfig& config,
-                               std::size_t rank_block) {
+                               std::size_t rank_block,
+                               std::size_t dimension_group) {
   MatrixMapBuilder builder(config.num_slots);
   const std::size_t n = config.block_size;
   const std::size_t period = n * n;
   const std::size_t rank_base = rank_block * n;
-  const std::size_t lanes = config.dims_per_expert_ct / n;
-  for (std::size_t lane = 0; lane < lanes; ++lane) {
-    const std::size_t target_base = lane * period;
+  const auto packing = PlanGroupedLanes(config.dims_per_expert_ct / n,
+                                        config.num_slots / period,
+                                        "CCMM combine expert input");
+  for (std::size_t lane_in_group = 0;
+       lane_in_group < packing.GroupLaneCount(dimension_group);
+       ++lane_in_group) {
+    const std::size_t dimension_block =
+        packing.LogicalLane(dimension_group, lane_in_group);
+    const std::size_t target_base = lane_in_group * period;
     for (std::size_t row = 0; row < n; ++row) {
       for (std::size_t column = 0; column < n; ++column) {
         const std::size_t rank = (row + column) % n;
-        const std::size_t source_dim = lane * n + column;
+        const std::size_t source_dim = dimension_block * n + column;
         builder.Add(target_base + jiang::ColumnPackedSlot(row, column, n),
                     source_dim * config.top_t + rank_base + rank);
       }
@@ -197,14 +206,27 @@ class CCMMCombine::Impl {
     }
     context->encoder_.Encode(score_period_mask, score_level, score_stage_scale,
                              score_mask);
+    dimension_packing = PlanGroupedLanes(
+        config.dims_per_expert_ct / config.block_size,
+        config.num_slots / period, "CCMM combine expert input");
+    active_dimension_groups = ActiveDimensionGroups(0);
     expert_adapters.clear();
     for (std::size_t rank_block = 0; rank_block < config.num_r_blocks;
          ++rank_block) {
-      expert_adapters.push_back(std::make_unique<Adapter>(
-          context, BuildExpertToTau(config, rank_block), score_level));
+      for (std::size_t dimension_group = 0;
+           dimension_group < active_dimension_groups;
+           ++dimension_group) {
+        expert_adapters.push_back(std::make_unique<Adapter>(
+            context,
+            BuildExpertToTau(config, rank_block, dimension_group),
+            score_level));
+      }
     }
     core = std::make_unique<jiang::JiangColumnPackingEngine<Word>>(
         context, config.block_size, config.num_slots, score_level - 1);
+    if (core->Lanes() != dimension_packing.physical_lanes) {
+      throw std::logic_error("CCMM combine Jiang lane count mismatch");
+    }
     if (core->OutputLevel() > 0) {
       output_adapter = std::make_unique<Adapter>(
           context, BuildLaneRowToInterleaved(config), core->OutputLevel());
@@ -239,9 +261,8 @@ class CCMMCombine::Impl {
       request.AddRequest(static_cast<int>(local * config.CubeSlots()),
                          score_level);
     }
-    const std::size_t score_lane_count = config.dims_per_expert_ct /
-                                         config.block_size;
-    for (std::size_t lanes = 1; lanes < score_lane_count; lanes *= 2) {
+    for (std::size_t lanes = 1; lanes < dimension_packing.lanes_per_group;
+         lanes *= 2) {
       request.AddRequest(
           NormalizeRotation(
               config.num_slots,
@@ -250,9 +271,18 @@ class CCMMCombine::Impl {
     }
     const std::size_t output_dim_blocks = config.output_dims_per_ct /
                                           config.block_size;
-    const std::size_t output_cts_per_expert_ct =
-        config.dims_per_expert_ct / config.output_dims_per_ct;
-    for (std::size_t local = 1; local < output_cts_per_expert_ct; ++local) {
+    for (std::size_t group = 0; group < dimension_packing.num_groups;
+         ++group) {
+      if (dimension_packing.GroupLaneCount(group) % output_dim_blocks != 0 ||
+          (group * dimension_packing.lanes_per_group) % output_dim_blocks !=
+              0) {
+        throw std::invalid_argument(
+            "CCMM combine dimension group must contain whole output chunks");
+      }
+    }
+    const std::size_t output_cts_per_group =
+        dimension_packing.lanes_per_group / output_dim_blocks;
+    for (std::size_t local = 1; local < output_cts_per_group; ++local) {
       request.AddRequest(
           static_cast<int>(local * output_dim_blocks * period),
           core->OutputLevel());
@@ -264,6 +294,12 @@ class CCMMCombine::Impl {
               -static_cast<long long>(c_block * config.block_size)),
           output_level);
     }
+    std::cout << "[CCMM DimensionPacking] logical_lanes="
+              << dimension_packing.logical_lanes
+              << " physical_lanes=" << dimension_packing.physical_lanes
+              << " lanes_per_group=" << dimension_packing.lanes_per_group
+              << " layout_groups=" << dimension_packing.num_groups
+              << " active_groups=" << active_dimension_groups << std::endl;
     interface.PrepareRotationKey(request);
     rotation_requests = request;
     prepared = true;
@@ -277,6 +313,18 @@ class CCMMCombine::Impl {
       context->HRot(result, input, interface.GetRotationKey(rotation), rotation);
     }
     return result;
+  }
+
+  std::size_t ActiveDimensionGroups(std::size_t expert_ct) const {
+    const std::size_t dimension_base =
+        expert_ct * config.dims_per_expert_ct;
+    if (dimension_base >= config.hidden_size) return 0;
+    const std::size_t active_dimensions =
+        std::min(config.dims_per_expert_ct,
+                 config.hidden_size - dimension_base);
+    const std::size_t active_blocks =
+        CeilDiv(active_dimensions, config.block_size);
+    return CeilDiv(active_blocks, dimension_packing.lanes_per_group);
   }
 
   std::vector<Ct> Evaluate(const std::vector<Ct>& scored_masks,
@@ -302,7 +350,8 @@ class CCMMCombine::Impl {
     }
 
     const std::size_t partial_count =
-        config.num_expert_cts * config.num_c_blocks;
+        config.num_expert_cts * config.num_c_blocks *
+        active_dimension_groups;
     std::vector<Ct> partials(partial_count);
     std::vector<std::uint8_t> partial_initialized(partial_count, 0);
     std::vector<Ct> rolling_scores;
@@ -364,7 +413,7 @@ class CCMMCombine::Impl {
             const std::size_t mask_ct = c_block / config.mask_blocks_per_ct;
             const std::size_t mask_local = c_block % config.mask_blocks_per_ct;
             // Align one cube, isolate its first expert period, then duplicate
-            // that period across the dimension lanes with doubling rotations.
+            // it across the physical lanes used by one dimension group.
             Ct aligned = RotateOrCopy(
                 current_scores[mask_ct * config.num_r_blocks + rank_block],
                 static_cast<int>(mask_local * config.CubeSlots()));
@@ -374,7 +423,7 @@ class CCMMCombine::Impl {
             context->Rescale(packed_score, masked);
             packed_score.SetScale(score_scale);
             for (std::size_t lanes = 1;
-                 lanes < config.dims_per_expert_ct / config.block_size;
+                 lanes < dimension_packing.lanes_per_group;
                  lanes *= 2) {
               Ct replicated = RotateOrCopy(
                   packed_score,
@@ -397,36 +446,49 @@ class CCMMCombine::Impl {
 
         for (std::size_t expert_ct = 0;
              expert_ct < config.num_expert_cts; ++expert_ct) {
-          OperandSet expert_operands;
-          measure(expert_seconds, [&] {
-            Ct packed_expert;
-            expert_adapters[rank_block]->Evaluate(
-                context, packed_expert,
-                expert_output_cts[expert * config.num_expert_cts + expert_ct],
-                interface.GetEvkMap());
-            // Routing and fresh expert encryption can differ by CKKS
-            // scale-rounding noise. Jiang products require identical metadata.
-            packed_expert.SetScale(score_scale);
-            if (debug_handler && expert == 0 && rank_block == 0 &&
-                expert_ct == 0) {
-              debug_handler("CombineCCMM:expert_tau_e0_r0_ct0", packed_expert);
-            }
-            expert_operands = core->ComputeRhsOperands(
-                context, packed_expert, interface.GetEvkMap());
-          });
-          measure(jiang_seconds, [&] {
-            for (std::size_t c_block = 0; c_block < config.num_c_blocks;
-                 ++c_block) {
-              Ct partial;
-              core->EvaluatePrepared(context, partial, score_operands[c_block],
-                                     expert_operands,
-                                     interface.GetEvkMap());
-              const std::size_t index =
-                  expert_ct * config.num_c_blocks + c_block;
-              ops.Accumulate(partials[index], partial_initialized[index],
-                             std::move(partial));
-            }
-          });
+          for (std::size_t dimension_group = 0;
+               dimension_group < ActiveDimensionGroups(expert_ct);
+               ++dimension_group) {
+            OperandSet expert_operands;
+            measure(expert_seconds, [&] {
+              Ct packed_expert;
+              const std::size_t adapter_index =
+                  rank_block * active_dimension_groups +
+                  dimension_group;
+              expert_adapters[adapter_index]->Evaluate(
+                  context, packed_expert,
+                  expert_output_cts[expert * config.num_expert_cts +
+                                    expert_ct],
+                  interface.GetEvkMap());
+              // Routing and fresh expert encryption can differ by CKKS
+              // scale-rounding noise. Jiang products require identical
+              // metadata.
+              packed_expert.SetScale(score_scale);
+              if (debug_handler && expert == 0 && rank_block == 0 &&
+                  expert_ct == 0 && dimension_group == 0) {
+                debug_handler("CombineCCMM:expert_tau_e0_r0_ct0",
+                              packed_expert);
+              }
+              expert_operands = core->ComputeRhsOperands(
+                  context, packed_expert, interface.GetEvkMap());
+            });
+            measure(jiang_seconds, [&] {
+              for (std::size_t c_block = 0;
+                   c_block < config.num_c_blocks; ++c_block) {
+                Ct partial;
+                core->EvaluatePrepared(
+                    context, partial, score_operands[c_block],
+                    expert_operands, interface.GetEvkMap());
+                const std::size_t index =
+                    (expert_ct * active_dimension_groups +
+                     dimension_group) *
+                        config.num_c_blocks +
+                    c_block;
+                ops.Accumulate(partials[index], partial_initialized[index],
+                               std::move(partial));
+              }
+            });
+          }
         }
       }
     }
@@ -441,36 +503,57 @@ class CCMMCombine::Impl {
     measure(output_seconds, [&] {
       for (std::size_t expert_ct = 0; expert_ct < config.num_expert_cts;
            ++expert_ct) {
-        for (std::size_t c_block = 0; c_block < config.num_c_blocks;
-             ++c_block) {
-          const Ct& partial =
-              partials[expert_ct * config.num_c_blocks + c_block];
-          for (std::size_t local = 0; local < output_cts_per_expert_ct;
-               ++local) {
-            const std::size_t output_index =
-                expert_ct * output_cts_per_expert_ct + local;
-            if (output_index >= config.num_output_cts) continue;
-            Ct canonical = RotateOrCopy(
-                partial,
-                static_cast<int>(local * output_dim_blocks * period));
-            Ct output_part;
-            if (output_adapter) {
-              output_adapter->Evaluate(context, output_part, canonical,
-                                       interface.GetEvkMap());
-            } else {
-              low_level_output_adapter->Evaluate(
-                  context, output_part, canonical, interface.GetEvkMap());
+        for (std::size_t dimension_group = 0;
+             dimension_group < ActiveDimensionGroups(expert_ct);
+             ++dimension_group) {
+          const std::size_t group_lane_count =
+              dimension_packing.GroupLaneCount(dimension_group);
+          const std::size_t output_cts_in_group =
+              group_lane_count / output_dim_blocks;
+          const std::size_t group_output_base =
+              dimension_group * dimension_packing.lanes_per_group /
+              output_dim_blocks;
+          for (std::size_t c_block = 0; c_block < config.num_c_blocks;
+               ++c_block) {
+            const std::size_t partial_index =
+                (expert_ct * active_dimension_groups +
+                 dimension_group) *
+                    config.num_c_blocks +
+                c_block;
+            if (!partial_initialized[partial_index]) {
+              throw std::logic_error(
+                  "CCMM combine dimension group was not initialized");
             }
-            if (c_block != 0) {
-              output_part = RotateOrCopy(
-                  output_part,
-                  NormalizeRotation(
-                      config.num_slots,
-                      -static_cast<long long>(c_block * config.block_size)));
+            const Ct& partial = partials[partial_index];
+            for (std::size_t local = 0; local < output_cts_in_group;
+                 ++local) {
+              const std::size_t output_index =
+                  expert_ct * output_cts_per_expert_ct +
+                  group_output_base + local;
+              if (output_index >= config.num_output_cts) continue;
+              Ct canonical = RotateOrCopy(
+                  partial,
+                  static_cast<int>(local * output_dim_blocks * period));
+              Ct output_part;
+              if (output_adapter) {
+                output_adapter->Evaluate(context, output_part, canonical,
+                                         interface.GetEvkMap());
+              } else {
+                low_level_output_adapter->Evaluate(
+                    context, output_part, canonical, interface.GetEvkMap());
+              }
+              if (c_block != 0) {
+                output_part = RotateOrCopy(
+                    output_part,
+                    NormalizeRotation(
+                        config.num_slots,
+                        -static_cast<long long>(c_block *
+                                                config.block_size)));
+              }
+              ops.Accumulate(output[output_index],
+                             output_initialized[output_index],
+                             std::move(output_part));
             }
-            ops.Accumulate(output[output_index],
-                           output_initialized[output_index],
-                           std::move(output_part));
           }
         }
       }
@@ -499,6 +582,8 @@ class CCMMCombine::Impl {
   Plaintext<Word> score_period_mask;
   std::vector<std::unique_ptr<Adapter>> expert_adapters;
   std::unique_ptr<jiang::JiangColumnPackingEngine<Word>> core;
+  GroupedLanePlan dimension_packing;
+  std::size_t active_dimension_groups = 0;
   std::unique_ptr<Adapter> output_adapter;
   std::unique_ptr<UnscaledLinearTransform<Word>> low_level_output_adapter;
   int score_level = -1;

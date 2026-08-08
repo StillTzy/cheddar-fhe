@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <string>
+#include <utility>
 
 namespace cheddar::moe {
 
@@ -32,6 +33,23 @@ std::size_t NextPowerOfTwo(std::size_t value, const char* context);
 std::size_t FloorPowerOfTwoSqrt(std::size_t numerator,
                                 std::size_t denominator,
                                 const char* context);
+
+struct GroupedLanePlan {
+  std::size_t logical_lanes = 0;
+  std::size_t physical_lanes = 0;
+  std::size_t lanes_per_group = 0;
+  std::size_t num_groups = 0;
+
+  std::pair<std::size_t, std::size_t> Locate(
+      std::size_t logical_lane) const;
+  std::size_t LogicalLane(std::size_t group,
+                          std::size_t lane_in_group) const;
+  std::size_t GroupLaneCount(std::size_t group) const;
+};
+
+GroupedLanePlan PlanGroupedLanes(std::size_t logical_lanes,
+                                 std::size_t physical_lanes,
+                                 const char* context);
 
 enum class MoePaddingPolicy {
   kRouting,
