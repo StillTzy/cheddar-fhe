@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "common/environment.h"
+#include "common/timing.h"
 #include "rope/rope.h"
 
 namespace {
@@ -87,7 +88,11 @@ int main(int argc, char** argv) {
         std::string(TRANSFORMER_PARAMETER_DIR) +
         "/bootparam_40_64bit.json";
     double theta = 10000.0;
+    std::string operation = "both";
     int input_level = 5;
+    std::size_t warmup_runs = 1;
+    std::size_t measured_runs = 1;
+    bool benchmark_online = false;
     bool check_layout = false;
     for (int index = 1; index < argc; ++index) {
       const std::string argument = argv[index];
@@ -97,16 +102,32 @@ int main(int argc, char** argv) {
         parameter_path = argv[++index];
       } else if (argument == "--theta" && index + 1 < argc) {
         theta = std::stod(argv[++index]);
+      } else if (argument == "--operation" && index + 1 < argc) {
+        operation = argv[++index];
       } else if (argument == "--input-level" && index + 1 < argc) {
         input_level = std::stoi(argv[++index]);
+      } else if (argument == "--benchmark-online") {
+        benchmark_online = true;
+      } else if (argument == "--warmup" && index + 1 < argc) {
+        warmup_runs = std::stoull(argv[++index]);
+      } else if (argument == "--runs" && index + 1 < argc) {
+        measured_runs = std::stoull(argv[++index]);
       } else if (argument == "--check-layout") {
         check_layout = true;
       } else {
         std::cerr << "Usage: " << argv[0]
-                  << " [--profile NAME] [--theta X] [--input-level L]"
+                  << " [--profile NAME] [--theta X]"
+                  << " [--operation normal|fused|both] [--input-level L]"
+                  << " [--benchmark-online] [--warmup N] [--runs N]"
                   << " [--parameters FILE] [--check-layout]" << std::endl;
         return 2;
       }
+    }
+    const bool run_normal = operation == "normal" || operation == "both";
+    const bool run_fused = operation == "fused" || operation == "both";
+    if (!run_normal && !run_fused) {
+      throw std::invalid_argument(
+          "RoPE operation must be normal, fused, or both");
     }
     const auto logical = cheddar::transform::PlanTransformerLayout(
         cheddar::transform::CanonicalProfile(profile_name));
@@ -129,7 +150,13 @@ int main(int argc, char** argv) {
     const auto packed = cheddar::transform::PackHidden(
         layout, input, layout.shape.hidden_size);
     cheddar::transform::Rope rope(environment.context, layout);
-    rope.Prepare(theta, input_level);
+    if (run_normal && run_fused) {
+      rope.Prepare(theta, input_level);
+    } else if (run_normal) {
+      rope.PrepareNormal(theta, input_level);
+    } else {
+      rope.PrepareFusedKeyTranspose(theta, input_level);
+    }
     environment.interface->PrepareRotationKey(rope.RotationRequests());
     const auto expected_logical =
         cheddar::transform::ApplyRopePlain(input, layout, theta);
@@ -139,41 +166,85 @@ int main(int argc, char** argv) {
         cheddar::transform::PackKeyTranspose(layout, expected_logical);
     const auto hidden_mask = cheddar::transform::HiddenActiveMask(
         layout, layout.shape.hidden_size);
-    const auto score_mask = cheddar::transform::ScoreActiveMask(layout);
+    const auto fused_mask = cheddar::transform::HiddenActiveMask(
+        layout, layout.shape.hidden_size);
     StatsAccumulator normal_accumulator;
     StatsAccumulator fused_accumulator;
+    std::vector<double> normal_samples(measured_runs, 0.0);
+    std::vector<double> fused_samples(measured_runs, 0.0);
     for (std::size_t ciphertext = 0; ciphertext < packed.size(); ++ciphertext) {
       auto encrypted = cheddar::transform::EncryptAtLevel(
           environment, packed[ciphertext], input_level);
-      {
-        const auto normal = rope.EvaluateCiphertext(
-            ciphertext, encrypted, environment.interface->GetEvkMap());
+      if (run_normal) {
+        cheddar::transform::Ct normal;
+        if (benchmark_online) {
+          const auto samples = cheddar::transform::MeasureOnlineMilliseconds(
+              warmup_runs, measured_runs, [&] {
+                normal = rope.EvaluateCiphertext(
+                    ciphertext, encrypted, environment.interface->GetEvkMap());
+              });
+          for (std::size_t run = 0; run < samples.size(); ++run) {
+            normal_samples[run] += samples[run];
+          }
+        } else {
+          normal = rope.EvaluateCiphertext(
+              ciphertext, encrypted, environment.interface->GetEvkMap());
+        }
         normal_accumulator.Add(
             cheddar::transform::DecryptReal(environment, normal),
             expected_normal[ciphertext], hidden_mask[ciphertext]);
       }
-      auto fused = rope.EvaluateFusedKeyTransposeCiphertext(
-          ciphertext, encrypted, environment.interface->GetEvkMap());
-      fused_accumulator.Add(
-          cheddar::transform::DecryptReal(environment, fused),
-          expected_fused[ciphertext], score_mask[ciphertext]);
+      if (run_fused) {
+        cheddar::transform::Ct fused;
+        if (benchmark_online) {
+          const auto samples = cheddar::transform::MeasureOnlineMilliseconds(
+              warmup_runs, measured_runs, [&] {
+                fused = rope.EvaluateFusedKeyTransposeCiphertext(
+                    ciphertext, encrypted, environment.interface->GetEvkMap());
+              });
+          for (std::size_t run = 0; run < samples.size(); ++run) {
+            fused_samples[run] += samples[run];
+          }
+        } else {
+          fused = rope.EvaluateFusedKeyTransposeCiphertext(
+              ciphertext, encrypted, environment.interface->GetEvkMap());
+        }
+        fused_accumulator.Add(
+            cheddar::transform::DecryptReal(environment, fused),
+            expected_fused[ciphertext], fused_mask[ciphertext]);
+      }
     }
     const auto normal_stats = normal_accumulator.Finish();
     const auto fused_stats = fused_accumulator.Finish();
-    PrintStats("rope", normal_stats);
-    PrintStats("rope_fused_k_transpose", fused_stats);
+    if (benchmark_online) {
+      if (run_normal) {
+        cheddar::transform::PrintOnlineTiming("rope", profile_name,
+                                               layout.hidden_cts,
+                                               normal_samples);
+      }
+      if (run_fused) {
+        cheddar::transform::PrintOnlineTiming("rope_fused_k_transpose",
+                                               profile_name, layout.hidden_cts,
+                                               fused_samples);
+      }
+    }
+    if (run_normal) PrintStats("rope", normal_stats);
+    if (run_fused) PrintStats("rope_fused_k_transpose", fused_stats);
     std::cout << "[Metadata] input_level=" << input_level
               << " output_level=" << rope.OutputLevel()
               << " theta=" << theta << " crypto_slots=" << layout.slots
+              << " operation=" << operation
+              << " fused_min_key_switching="
+              << (run_fused ? "true" : "not_applicable")
               << " packing="
               << (layout.slots == logical.slots ? "native" : "padded")
               << std::endl;
-    return normal_stats.nonfinite_count == 0 &&
-                   fused_stats.nonfinite_count == 0 &&
-                   normal_stats.max_abs <= 1e-3 &&
-                   fused_stats.max_abs <= 1e-3 &&
-                   normal_stats.inactive_max_abs <= 1e-3 &&
-                   fused_stats.inactive_max_abs <= 1e-3
+    return (!run_normal || (normal_stats.nonfinite_count == 0 &&
+                            normal_stats.max_abs <= 1e-3 &&
+                            normal_stats.inactive_max_abs <= 1e-3)) &&
+                   (!run_fused || (fused_stats.nonfinite_count == 0 &&
+                                   fused_stats.max_abs <= 1e-3 &&
+                                   fused_stats.inactive_max_abs <= 1e-3))
                ? 0
                : 1;
   } catch (const std::exception& error) {

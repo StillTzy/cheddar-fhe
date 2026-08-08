@@ -30,7 +30,8 @@ class PreparedTransform {
  public:
   PreparedTransform(ConstContextPtr<Word> context, StripedMatrix matrix,
                     int input_level, bool rescale_output = true,
-                    double plaintext_scale = 0.0);
+                    double plaintext_scale = 0.0,
+                    bool min_key_switching = false);
   ~PreparedTransform();
 
   PreparedTransform(const PreparedTransform&) = delete;

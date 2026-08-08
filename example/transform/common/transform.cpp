@@ -29,6 +29,23 @@ std::pair<int, int> ChooseBsgs(const StripedMatrix& matrix) {
   return {baby_steps, (span + baby_steps - 1) / baby_steps};
 }
 
+void CompleteMinKeySwitchingRotations(StripedMatrix& matrix) {
+  int stride = 0;
+  for (const auto& [rotation, unused] : matrix) {
+    (void)unused;
+    stride = std::gcd(stride, rotation);
+  }
+  const auto [baby_steps, giant_steps] = ChooseBsgs(matrix);
+  const std::size_t slots = static_cast<std::size_t>(matrix.GetWidth());
+  for (int baby = 0; baby < baby_steps; ++baby) {
+    matrix.try_emplace(baby * stride, slots, Complex{0.0, 0.0});
+  }
+  const int giant_stride = baby_steps * stride;
+  for (int giant = 0; giant < giant_steps; ++giant) {
+    matrix.try_emplace(giant * giant_stride, slots, Complex{0.0, 0.0});
+  }
+}
+
 }  // namespace
 
 int Level(const Context<Word>& context, const Ct& value) {
@@ -64,8 +81,10 @@ StripedMatrix MatrixBuilder::Finish() {
 class PreparedTransform::Impl {
  public:
   Impl(ConstContextPtr<Word> context, StripedMatrix matrix, int input_level,
-       bool rescale_output, double plaintext_scale)
-      : input_level(input_level), rescale_output(rescale_output) {
+       bool rescale_output, double plaintext_scale, bool min_key_switching)
+      : input_level(input_level),
+        rescale_output(rescale_output),
+        min_key_switching(min_key_switching) {
     if (!context || input_level < 0) {
       throw std::invalid_argument("invalid prepared transform context/level");
     }
@@ -78,6 +97,11 @@ class PreparedTransform::Impl {
     if (!(plaintext_scale > 1.0)) {
       throw std::invalid_argument(
           "prepared transform plaintext scale must be a normal CKKS scale");
+    }
+    if (min_key_switching && matrix.size() > 1) {
+      // MinKS composes rotations from one baby and one giant stride. Zero
+      // diagonals complete those sequences without changing the transform.
+      CompleteMinKeySwitchingRotations(matrix);
     }
     if (matrix.size() == 1 && matrix.begin()->first == 0) {
       diagonal = std::make_unique<Plaintext<Word>>();
@@ -93,6 +117,7 @@ class PreparedTransform::Impl {
 
   int input_level;
   bool rescale_output;
+  bool min_key_switching;
   std::unique_ptr<Plaintext<Word>> diagonal;
   std::unique_ptr<LinearTransform<Word>> transform;
 };
@@ -100,15 +125,18 @@ class PreparedTransform::Impl {
 PreparedTransform::PreparedTransform(ConstContextPtr<Word> context,
                                      StripedMatrix matrix, int input_level,
                                      bool rescale_output,
-                                     double plaintext_scale)
+                                     double plaintext_scale,
+                                     bool min_key_switching)
     : impl_(std::make_unique<Impl>(std::move(context), std::move(matrix),
                                    input_level, rescale_output,
-                                   plaintext_scale)) {}
+                                   plaintext_scale, min_key_switching)) {}
 
 PreparedTransform::~PreparedTransform() = default;
 
 void PreparedTransform::AddRequiredRotations(EvkRequest& request) const {
-  if (impl_->transform) impl_->transform->AddRequiredRotations(request);
+  if (impl_->transform) {
+    impl_->transform->AddRequiredRotations(request, impl_->min_key_switching);
+  }
 }
 
 void PreparedTransform::Evaluate(ConstContextPtr<Word> context, Ct& result,
@@ -126,7 +154,8 @@ void PreparedTransform::Evaluate(ConstContextPtr<Word> context, Ct& result,
       result = std::move(product);
     }
   } else {
-    impl_->transform->Evaluate(context, result, input, keys);
+    impl_->transform->Evaluate(context, result, input, keys,
+                               impl_->min_key_switching);
   }
 }
 

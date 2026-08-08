@@ -131,20 +131,17 @@ std::vector<double> UnpackScores(const TransformerLayout& layout,
 
 PackedReal PackKeyTranspose(const TransformerLayout& layout,
                             const std::vector<double>& key_row_major) {
-  if (layout.shape.sequence_length != layout.d_head) {
-    throw std::invalid_argument("K transpose packing requires S == d_head");
-  }
   RequireSize(key_row_major.size(),
               CheckedMultiply(layout.shape.sequence_length,
                               layout.shape.hidden_size, "key transpose"),
               "key transpose input");
-  PackedReal result(layout.score_cts,
+  PackedReal result(layout.hidden_cts,
                     std::vector<double>(layout.slots, 0.0));
   for (std::size_t head = 0; head < layout.shape.num_heads; ++head) {
-    const std::size_t ciphertext = head / layout.heads_per_score_ct;
-    const std::size_t local_head = head % layout.heads_per_score_ct;
-    const std::size_t base = local_head * layout.shape.sequence_length *
-                             layout.shape.sequence_length;
+    const std::size_t ciphertext = head / layout.heads_per_hidden_ct;
+    const std::size_t local_head = head % layout.heads_per_hidden_ct;
+    const std::size_t base =
+        local_head * layout.shape.sequence_length * layout.d_head;
     for (std::size_t token = 0; token < layout.shape.sequence_length; ++token) {
       for (std::size_t dimension = 0; dimension < layout.d_head; ++dimension) {
         result[ciphertext][base + token * layout.d_head + dimension] =

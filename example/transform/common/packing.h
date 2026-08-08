@@ -29,7 +29,7 @@ PackedReal PackScores(const TransformerLayout& layout,
 std::vector<double> UnpackScores(const TransformerLayout& layout,
                                  const PackedReal& packed);
 
-// Packs K^T as an ordinary square Jiang RHS: each head period stores
+// Packs K^T as an ordinary rectangular Jiang RHS: each head period stores
 // slot[token*d_head + dimension] = K[token, dimension].
 PackedReal PackKeyTranspose(const TransformerLayout& layout,
                             const std::vector<double>& key_row_major);

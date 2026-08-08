@@ -5,6 +5,7 @@
 
 #include "ccmm/ccmm.h"
 #include "common/environment.h"
+#include "common/timing.h"
 
 namespace {
 void PrintStats(const char* label, const cheddar::transform::ErrorStats& stats) {
@@ -26,6 +27,9 @@ int main(int argc, char** argv) {
         std::string(TRANSFORMER_PARAMETER_DIR) +
         "/bootparam_40_64bit.json";
     int input_level = 6;
+    std::size_t warmup_runs = 1;
+    std::size_t measured_runs = 1;
+    bool benchmark_online = false;
     bool check_layout = false;
     for (int index = 1; index < argc; ++index) {
       const std::string argument = argv[index];
@@ -35,11 +39,18 @@ int main(int argc, char** argv) {
         parameter_path = argv[++index];
       } else if (argument == "--input-level" && index + 1 < argc) {
         input_level = std::stoi(argv[++index]);
+      } else if (argument == "--benchmark-online") {
+        benchmark_online = true;
+      } else if (argument == "--warmup" && index + 1 < argc) {
+        warmup_runs = std::stoull(argv[++index]);
+      } else if (argument == "--runs" && index + 1 < argc) {
+        measured_runs = std::stoull(argv[++index]);
       } else if (argument == "--check-layout") {
         check_layout = true;
       } else {
         std::cerr << "Usage: " << argv[0]
                   << " [--profile NAME] [--input-level L]"
+                  << " [--benchmark-online] [--warmup N] [--runs N]"
                   << " [--parameters FILE] [--check-layout]" << std::endl;
         return 2;
       }
@@ -114,10 +125,31 @@ int main(int argc, char** argv) {
     cheddar::transform::BatchCcmm ccmm(environment.context, layout);
     ccmm.Prepare(input_level);
     environment.interface->PrepareRotationKey(ccmm.RotationRequests());
-    const auto qk = ccmm.EvaluateQkTranspose(
-        query_ct, key_ct, environment.interface->GetEvkMap());
-    const auto soft_v = ccmm.EvaluateSoftV(
-        probability_ct, value_ct, environment.interface->GetEvkMap());
+    std::vector<cheddar::transform::Ct> qk;
+    std::vector<cheddar::transform::Ct> soft_v;
+    if (benchmark_online) {
+      const auto qk_samples = cheddar::transform::MeasureOnlineMilliseconds(
+          warmup_runs, measured_runs, [&] {
+            qk = ccmm.EvaluateQkTranspose(
+                query_ct, key_ct, environment.interface->GetEvkMap());
+          });
+      cheddar::transform::PrintOnlineTiming("qk_transpose_ccmm", profile_name,
+                                             layout.score_cts, qk_samples);
+      const auto soft_v_samples =
+          cheddar::transform::MeasureOnlineMilliseconds(
+              warmup_runs, measured_runs, [&] {
+                soft_v = ccmm.EvaluateSoftV(
+                    probability_ct, value_ct,
+                    environment.interface->GetEvkMap());
+              });
+      cheddar::transform::PrintOnlineTiming("softmax_v_ccmm", profile_name,
+                                             layout.score_cts, soft_v_samples);
+    } else {
+      qk = ccmm.EvaluateQkTranspose(
+          query_ct, key_ct, environment.interface->GetEvkMap());
+      soft_v = ccmm.EvaluateSoftV(
+          probability_ct, value_ct, environment.interface->GetEvkMap());
+    }
     const auto expected_qk = cheddar::transform::PackScores(
         layout,
         cheddar::transform::ApplyQkTransposePlain(query, key, layout));

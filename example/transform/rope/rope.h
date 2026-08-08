@@ -17,6 +17,8 @@ class Rope {
   Rope& operator=(const Rope&) = delete;
 
   void Prepare(double theta, int input_level);
+  void PrepareNormal(double theta, int input_level);
+  void PrepareFusedKeyTranspose(double theta, int input_level);
   Ct EvaluateCiphertext(std::size_t ciphertext, const Ct& hidden,
                         const EvkMap<Word>& keys) const;
   Ct EvaluateFusedKeyTransposeCiphertext(

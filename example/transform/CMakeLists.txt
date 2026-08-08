@@ -59,3 +59,12 @@ foreach(test_name attention_pipeline ffn_pipeline)
     TRANSFORMER_PARAMETER_DIR="${CMAKE_SOURCE_DIR}/parameters"
   )
 endforeach()
+
+add_executable(test_online_primitives
+  test/test_online_primitives.cpp
+)
+target_link_libraries(test_online_primitives PRIVATE transformer_common)
+target_compile_options(test_online_primitives PRIVATE -Wall -O3)
+target_compile_definitions(test_online_primitives PRIVATE
+  TRANSFORMER_PARAMETER_DIR="${CMAKE_SOURCE_DIR}/parameters"
+)

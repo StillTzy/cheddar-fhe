@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "common/environment.h"
+#include "common/timing.h"
 #include "pcmm/pcmm.h"
 
 namespace {
@@ -32,6 +33,9 @@ int main(int argc, char** argv) {
     std::size_t output_dimension = 0;
     std::size_t output_ciphertext = 0;
     int input_level = 5;
+    std::size_t warmup_runs = 1;
+    std::size_t measured_runs = 1;
+    bool benchmark_online = false;
     bool check_layout = false;
     for (int index = 1; index < argc; ++index) {
       const std::string argument = argv[index];
@@ -45,12 +49,19 @@ int main(int argc, char** argv) {
         output_ciphertext = std::stoull(argv[++index]);
       } else if (argument == "--input-level" && index + 1 < argc) {
         input_level = std::stoi(argv[++index]);
+      } else if (argument == "--benchmark-online") {
+        benchmark_online = true;
+      } else if (argument == "--warmup" && index + 1 < argc) {
+        warmup_runs = std::stoull(argv[++index]);
+      } else if (argument == "--runs" && index + 1 < argc) {
+        measured_runs = std::stoull(argv[++index]);
       } else if (argument == "--check-layout") {
         check_layout = true;
       } else {
         std::cerr << "Usage: " << argv[0]
                   << " [--profile NAME] [--output-dim D] [--output-ct I]"
                   << " [--input-level L] [--parameters FILE]"
+                  << " [--benchmark-online] [--warmup N] [--runs N]"
                   << " [--check-layout]" << std::endl;
         return 2;
       }
@@ -113,8 +124,19 @@ int main(int argc, char** argv) {
                                   output_dimension);
     pcmm.PrepareBlock(output_ciphertext, weights, input_level);
     environment.interface->PrepareRotationKey(pcmm.RotationRequests());
-    auto output = pcmm.EvaluatePreparedBlock(
-        encrypted_input, environment.interface->GetEvkMap());
+    cheddar::transform::Ct output;
+    if (benchmark_online) {
+      const auto samples = cheddar::transform::MeasureOnlineMilliseconds(
+          warmup_runs, measured_runs, [&] {
+            output = pcmm.EvaluatePreparedBlock(
+                encrypted_input, environment.interface->GetEvkMap());
+          });
+      cheddar::transform::PrintOnlineTiming("pcmm_block", profile_name, 1,
+                                             samples);
+    } else {
+      output = pcmm.EvaluatePreparedBlock(
+          encrypted_input, environment.interface->GetEvkMap());
+    }
 
     std::vector<double> expected(layout.shape.sequence_length * active_outputs,
                                  0.0);

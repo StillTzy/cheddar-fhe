@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "common/environment.h"
+#include "common/timing.h"
 #include "softmax/softmax.h"
 
 int main(int argc, char** argv) {
@@ -14,17 +15,31 @@ int main(int argc, char** argv) {
         std::string(TRANSFORMER_PARAMETER_DIR) +
         "/bootparam_40_64bit.json";
     bool check_layout = false;
+    int requested_input_level = -1;
+    std::size_t warmup_runs = 1;
+    std::size_t measured_runs = 1;
+    bool benchmark_online = false;
     for (int index = 1; index < argc; ++index) {
       const std::string argument = argv[index];
       if (argument == "--profile" && index + 1 < argc) {
         profile_name = argv[++index];
       } else if (argument == "--parameters" && index + 1 < argc) {
         parameter_path = argv[++index];
+      } else if (argument == "--input-level" && index + 1 < argc) {
+        requested_input_level = std::stoi(argv[++index]);
+      } else if (argument == "--benchmark-online") {
+        benchmark_online = true;
+      } else if (argument == "--warmup" && index + 1 < argc) {
+        warmup_runs = std::stoull(argv[++index]);
+      } else if (argument == "--runs" && index + 1 < argc) {
+        measured_runs = std::stoull(argv[++index]);
       } else if (argument == "--check-layout") {
         check_layout = true;
       } else {
         std::cerr << "Usage: " << argv[0]
                   << " [--profile NAME] [--parameters FILE]"
+                  << " [--input-level L] [--benchmark-online]"
+                  << " [--warmup N] [--runs N]"
                   << " [--check-layout]" << std::endl;
         return 2;
       }
@@ -68,7 +83,9 @@ int main(int argc, char** argv) {
         }
       }
     }
-    const int input_level = environment.parameters->default_encryption_level_;
+    const int input_level = requested_input_level < 0
+                                ? environment.parameters->default_encryption_level_
+                                : requested_input_level;
     const double input_scale = environment.parameters->GetScale(input_level);
     const auto encrypted = cheddar::transform::EncryptPacked(
         environment, cheddar::transform::PackScores(layout, normalized),
@@ -77,7 +94,16 @@ int main(int argc, char** argv) {
         environment.context, *environment.interface, layout);
     softmax.Prepare(input_level, input_scale);
     environment.interface->PrepareRotationKey(softmax.RotationRequests());
-    const auto result = softmax.EvaluateNormalized(encrypted);
+    cheddar::transform::AttentionSoftmaxResult result;
+    if (benchmark_online) {
+      const auto samples = cheddar::transform::MeasureOnlineMilliseconds(
+          warmup_runs, measured_runs,
+          [&] { result = softmax.EvaluateNormalized(encrypted); });
+      cheddar::transform::PrintOnlineTiming("attention_softmax", profile_name,
+                                             layout.score_cts, samples);
+    } else {
+      result = softmax.EvaluateNormalized(encrypted);
+    }
     const auto expected_packed =
         cheddar::transform::PackScores(layout, expected);
     const auto stats = cheddar::transform::ComparePacked(

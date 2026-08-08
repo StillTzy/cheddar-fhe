@@ -20,6 +20,8 @@ class BatchCcmm {
 
   // query is ordinary [S,d_head] column packing; key_transpose is the fused
   // RoPE output containing [d_head,S] column packing in the same head periods.
+  // When S is a multiple of d_head, the implementation composes complete
+  // d_head-square Jiang blocks and returns canonical [S,S] score packing.
   std::vector<Ct> EvaluateQkTranspose(
       const std::vector<Ct>& query,
       const std::vector<Ct>& key_transpose,

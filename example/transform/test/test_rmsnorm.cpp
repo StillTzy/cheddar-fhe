@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "common/environment.h"
+#include "common/timing.h"
 #include "norm/rmsnorm.h"
 
 int main(int argc, char** argv) {
@@ -13,6 +14,10 @@ int main(int argc, char** argv) {
         std::string(TRANSFORMER_PARAMETER_DIR) +
         "/bootparam_40_64bit.json";
     bool standalone_gamma = false;
+    int requested_input_level = -1;
+    std::size_t warmup_runs = 1;
+    std::size_t measured_runs = 1;
+    bool benchmark_online = false;
     bool check_layout = false;
     for (int index = 1; index < argc; ++index) {
       const std::string argument = argv[index];
@@ -22,11 +27,21 @@ int main(int argc, char** argv) {
         parameter_path = argv[++index];
       } else if (argument == "--standalone-gamma") {
         standalone_gamma = true;
+      } else if (argument == "--input-level" && index + 1 < argc) {
+        requested_input_level = std::stoi(argv[++index]);
+      } else if (argument == "--benchmark-online") {
+        benchmark_online = true;
+      } else if (argument == "--warmup" && index + 1 < argc) {
+        warmup_runs = std::stoull(argv[++index]);
+      } else if (argument == "--runs" && index + 1 < argc) {
+        measured_runs = std::stoull(argv[++index]);
       } else if (argument == "--check-layout") {
         check_layout = true;
       } else {
         std::cerr << "Usage: " << argv[0]
                   << " [--profile NAME] [--standalone-gamma]"
+                  << " [--input-level L] [--benchmark-online]"
+                  << " [--warmup N] [--runs N]"
                   << " [--parameters FILE] [--check-layout]" << std::endl;
         return 2;
       }
@@ -73,7 +88,9 @@ int main(int argc, char** argv) {
             (standalone_gamma ? gamma[column] : 1.0);
       }
     }
-    const int input_level = environment.parameters->default_encryption_level_;
+    const int input_level = requested_input_level < 0
+                                ? environment.parameters->default_encryption_level_
+                                : requested_input_level;
     const double input_scale = environment.parameters->GetScale(input_level);
     const auto encrypted = cheddar::transform::EncryptPacked(
         environment,
@@ -87,7 +104,16 @@ int main(int argc, char** argv) {
                                      *environment.interface, layout, config);
     norm.Prepare(input_level, input_scale, gamma);
     environment.interface->PrepareRotationKey(norm.RotationRequests());
-    const auto trace = norm.EvaluateWithTrace(encrypted);
+    cheddar::transform::RmsNormTrace trace;
+    if (benchmark_online) {
+      const auto samples = cheddar::transform::MeasureOnlineMilliseconds(
+          warmup_runs, measured_runs,
+          [&] { trace = norm.EvaluateWithTrace(encrypted); });
+      cheddar::transform::PrintOnlineTiming("rmsnorm", profile_name,
+                                             layout.hidden_cts, samples);
+    } else {
+      trace = norm.EvaluateWithTrace(encrypted);
+    }
     const auto stats = cheddar::transform::ComparePacked(
         environment, trace.output,
         cheddar::transform::PackHidden(layout, expected,

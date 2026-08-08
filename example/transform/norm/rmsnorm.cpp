@@ -56,7 +56,7 @@ class RmsNorm::Impl {
   }
 
   void Prepare(int level, double scale, const std::vector<double>& gamma) {
-    if (level < 11 || !(scale > 1.0)) {
+    if (level < 7 || !(scale > 1.0)) {
       throw std::invalid_argument("RMSNorm input metadata is insufficient");
     }
     if (!gamma.empty() && gamma.size() != layout.shape.hidden_size) {
