@@ -34,12 +34,13 @@ message(STATUS "RMM source dir: ${rmm_SOURCE_DIR}")
 option(ENABLE_EXTENSION "Enable extension sources" ON)
 option(BUILD_UNITTEST "Build unit tests" ON)
 option(BUILD_MOE_EXAMPLE "Build the MoE examples" OFF)
+option(BUILD_TRANSFORM_EXAMPLE "Build the Transformer examples" OFF)
 option(USE_GMP "Use GMP instead of libtommath" OFF)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-if(BUILD_UNITTEST OR BUILD_MOE_EXAMPLE)
+if(BUILD_UNITTEST OR BUILD_MOE_EXAMPLE OR BUILD_TRANSFORM_EXAMPLE)
   FetchContent_Declare(
     jsoncpp
     GIT_REPOSITORY https://github.com/nlohmann/json.git
@@ -132,4 +133,11 @@ if (BUILD_MOE_EXAMPLE)
     message(FATAL_ERROR "BUILD_MOE_EXAMPLE requires ENABLE_EXTENSION=ON")
   endif()
   add_subdirectory(example/moe)
+endif()
+
+if (BUILD_TRANSFORM_EXAMPLE)
+  if (NOT ENABLE_EXTENSION)
+    message(FATAL_ERROR "BUILD_TRANSFORM_EXAMPLE requires ENABLE_EXTENSION=ON")
+  endif()
+  add_subdirectory(example/transform)
 endif()

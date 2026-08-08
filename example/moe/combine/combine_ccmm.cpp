@@ -83,6 +83,7 @@ StripedMatrix BuildExpertToTau(const CombineConfig& config,
     for (std::size_t row = 0; row < n; ++row) {
       for (std::size_t column = 0; column < n; ++column) {
         const std::size_t rank = (row + column) % n;
+        if (rank_base + rank >= config.top_t) continue;
         const std::size_t source_dim = dimension_block * n + column;
         builder.Add(target_base + jiang::ColumnPackedSlot(row, column, n),
                     source_dim * config.top_t + rank_base + rank);

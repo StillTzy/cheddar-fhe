@@ -30,6 +30,22 @@ target_include_directories(moe_layout_test PRIVATE
                            ${CMAKE_SOURCE_DIR}/example/moe)
 target_link_libraries(moe_layout_test PRIVATE gtest_main)
 
+set(TRANSFORMER_COMMON_SOURCES
+    ${CMAKE_SOURCE_DIR}/example/transform/common/config.cpp
+    ${CMAKE_SOURCE_DIR}/example/transform/common/packing.cpp)
+
+add_executable(transformer_layout_test TransformerLayout.cpp
+               ${TRANSFORMER_COMMON_SOURCES})
+target_include_directories(transformer_layout_test PRIVATE
+                           ${CMAKE_SOURCE_DIR}/example/transform)
+target_link_libraries(transformer_layout_test PRIVATE gtest_main)
+
+add_executable(transformer_packing_test TransformerPacking.cpp
+               ${TRANSFORMER_COMMON_SOURCES})
+target_include_directories(transformer_packing_test PRIVATE
+                           ${CMAKE_SOURCE_DIR}/example/transform)
+target_link_libraries(transformer_packing_test PRIVATE gtest_main)
+
 if (ENABLE_EXTENSION)
   add_executable(boot_test Bootstrapping.cpp)
   target_link_libraries(boot_test

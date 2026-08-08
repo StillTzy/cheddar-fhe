@@ -1,5 +1,6 @@
 .ipynb_checkpoints
 build/
+build-transformer/
 dist-prepared/
 backup/
 .vscode/

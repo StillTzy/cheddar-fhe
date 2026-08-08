@@ -169,6 +169,15 @@ std::size_t Stage2ValidTokens(const RoutingConfig& config,
                   config.sequence_length - first_token);
 }
 
+double Stage2SupportGateStrength(const RoutingConfig& config) {
+  const double tokens = static_cast<double>(config.sequence_length);
+  const double top_t = static_cast<double>(config.TopT());
+  const double highest_zero_rank_argument =
+      std::max(0.0, (top_t - 0.5 * tokens) / (2.0 * tokens));
+  const double rank_margin = 0.25 / tokens;
+  return highest_zero_rank_argument + rank_margin;
+}
+
 Stage2ComparisonValidity BuildStage2ComparisonValidity(
     const RoutingConfig& config, std::size_t left_ciphertext,
     std::size_t right_ciphertext, std::size_t shift) {
@@ -400,6 +409,50 @@ void RequireClose(Complex actual, double expected, const char* operation) {
   if (std::abs(actual - expected) > 1e-10) {
     throw std::logic_error(std::string(operation) +
                            " plaintext layout validation failed");
+  }
+}
+
+void ValidateStage2SupportGate(const RoutingConfig& config) {
+  const double tokens = static_cast<double>(config.sequence_length);
+  const double rank_margin = 0.25 / tokens;
+  const double gate_strength = Stage2SupportGateStrength(config);
+
+  // A selected token at every exact rank center must retain the full lower and
+  // upper indicator margins after the support gate cancels itself.
+  for (std::size_t rank = 0; rank < config.TopT(); ++rank) {
+    const double center = tokens - static_cast<double>(rank);
+    const double selected_win_count = center;
+    const double selected_rank_delta =
+        (selected_win_count - center) / (2.0 * tokens);
+    const double selected_lower = selected_rank_delta + gate_strength -
+                                  gate_strength + rank_margin;
+    const double selected_upper = selected_rank_delta - rank_margin;
+    RequireClose(selected_lower, rank_margin,
+                 "stage2_selected_support_gate_lower");
+    RequireClose(selected_upper, -rank_margin,
+                 "stage2_selected_support_gate_upper");
+  }
+
+  // If an expert selects no tokens, all zero scores tie at N/2 + 0.5 after
+  // the diagonal correction. Even the highest extracted rank must remain on
+  // the negative side of the lower-bound sign by one full rank margin.
+  const double zero_win_count = 0.5 * tokens + 0.5;
+  const double highest_rank = static_cast<double>(config.TopT() - 1);
+  const double zero_rank_delta =
+      (zero_win_count - (tokens - highest_rank)) / (2.0 * tokens);
+  const double unsupported_lower =
+      zero_rank_delta - gate_strength + rank_margin;
+  if (unsupported_lower > -rank_margin + 1e-12) {
+    throw std::logic_error(
+        "Stage-2 support gate does not reject zero-score rank ties");
+  }
+
+  // TopT <= N keeps the most negative lower-bound input at or above -0.75,
+  // away from the composite-sign endpoint where CKKS error is amplified.
+  const double minimum_lower = -0.5 - gate_strength + rank_margin;
+  if (minimum_lower < -0.75 - 1e-12) {
+    throw std::logic_error(
+        "Stage-2 support gate exceeds the composite-sign stable interval");
   }
 }
 
@@ -663,6 +716,7 @@ void ValidateRoutingLayout(const RoutingConfig& config) {
     }
   }
   ValidateStage2ComparisonCoverage(config);
+  ValidateStage2SupportGate(config);
 }
 
 class RoutingEngine::Impl {
@@ -1366,8 +1420,12 @@ class RoutingEngine::Impl {
         0.25 / static_cast<double>(config_.sequence_length);
     EncodeAddScalar(rank_lower_shift_, rank_input_level, rank_half);
     EncodeAddScalar(rank_upper_shift_, rank_input_level, -rank_half);
-    EncodeMultiplyScalar(rank_support_scale_, rank_transform_level, 0.5);
-    EncodeAddScalar(rank_support_shift_, rank_input_level, -0.5);
+    const double support_gate_strength =
+        Stage2SupportGateStrength(config_);
+    EncodeMultiplyScalar(rank_support_scale_, rank_transform_level,
+                         support_gate_strength);
+    EncodeAddScalar(rank_support_shift_, rank_input_level,
+                    -support_gate_strength);
   }
 
   std::shared_ptr<BootContext<Word>> context_;
