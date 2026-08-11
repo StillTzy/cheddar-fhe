@@ -10,7 +10,9 @@ RUN_ROOT=${1%/}
 RAW_ROOT="$RUN_ROOT/raw/main"
 COMMAND_LOG="$RUN_ROOT/commands.log"
 PROGRESS_LOG="$RUN_ROOT/metadata/benchmark-progress.log"
-PARAMETERS=parameters/bootparam_40_64bit.json
+BUILD_DIR=${BUILD_DIR:-build}
+PARAMETERS=${PARAMETERS:-parameters/bootparam_40_64bit.json}
+MODELS=${MODELS:-qwen,deepseek,gpt_style,granite}
 : "${EXPECTED_GPU_UUID:?Set EXPECTED_GPU_UUID to the physical GPU UUID}"
 
 mapfile -t visible_gpu_uuids < <(
@@ -41,6 +43,10 @@ timestamp() {
 
 progress() {
   printf '[%s] %s\n' "$(timestamp)" "$*" | tee -a "$PROGRESS_LOG"
+}
+
+model_enabled() {
+  [[ ",$MODELS," == *",$1,"* ]]
 }
 
 validate_sample() {
@@ -75,7 +81,8 @@ validate_sample() {
       ;;
     expert:regular|expert:shared)
       grep -q '^\[Timing\] .* core_ms=' "$output" &&
-        grep -q '^\[Result\] numerical_correctness=PASS' "$output"
+        grep -q '^\[Result\] numerical_correctness=PASS' "$output" &&
+        grep -q '^\[ExpertAggregate\] .* result=PASS$' "$output"
       ;;
     *)
       return 1
@@ -147,7 +154,7 @@ run_sample() {
 run_frontend() {
   local model=$1 experts=$2 top_k=$3 input_dim=$4 sample=$5
   run_sample "$model" frontend softmax "$sample" \
-    ./build/example/moe/test_softmax \
+    "$BUILD_DIR/example/moe/test_softmax" \
     --parameters "$PARAMETERS" --skip-routing --input-dim "$input_dim" \
     --num-experts "$experts" --sequence-length 128 --top-k "$top_k" \
     --capacity-factor 2
@@ -157,13 +164,13 @@ run_routing() {
   local model=$1 method=$2 experts=$3 top_k=$4 sample=$5
   if [[ $method == comparison-reuse ]]; then
     run_sample "$model" routing "$method" "$sample" \
-      ./build/example/moe/test_routing \
+      "$BUILD_DIR/example/moe/test_routing" \
       --parameters "$PARAMETERS" --sequence-length 128 \
       --num-experts "$experts" --top-k "$top_k" --capacity-factor 2 \
       --warmup-runs 1 --runs 1 --separated-scores
   else
     run_sample "$model" routing "$method" "$sample" \
-      ./build/example/moe/test_routing_ranking_independent \
+      "$BUILD_DIR/example/moe/test_routing_ranking_independent" \
       --parameter "$PARAMETERS" --sequence-length 128 \
       --num-experts "$experts" --top-k "$top_k" --capacity-factor 2 \
       --separated-scores
@@ -174,17 +181,50 @@ run_sparse() {
   local model=$1 component=$2 method=$3 experts=$4 top_k=$5 hidden_size=$6
   local sample=$7
   run_sample "$model" "$component" "$method" "$sample" \
-    ./build/example/moe/test_"$component" --method "$method" \
+    "$BUILD_DIR/example/moe/test_$component" --method "$method" \
     --parameters "$PARAMETERS" --sequence-length 128 \
     --num-experts "$experts" --top-k "$top_k" --capacity-factor 2 \
     --hidden-size "$hidden_size" --warmup 1 --runs 1
 }
 
+run_expert_with_multiplier() {
+  local physical_batch=$1
+  local core_multiplier=$2
+  shift 2
+
+  "$@" | awk -v physical_batch="$physical_batch" \
+    -v core_multiplier="$core_multiplier" '
+      { print }
+      /^\[Timing\] / {
+        for (field = 1; field <= NF; ++field) {
+          if ($field ~ /^core_ms=/) {
+            split($field, parts, "=")
+            core_ms = parts[2]
+          }
+        }
+      }
+      /^\[Result\] numerical_correctness=PASS/ { correctness_pass = 1 }
+      END {
+        if (core_ms == "" || !correctness_pass) {
+          print "Expert aggregate could not find a valid core timing" \
+            > "/dev/stderr"
+          exit 3
+        }
+        printf("[ExpertAggregate] logical_batch=%d physical_batch=%d " \
+               "core_multiplier=%d per_evaluation_core_ms=%.6f " \
+               "per_semantic_expert_core_ms=%.6f result=PASS\n",
+               physical_batch * core_multiplier, physical_batch,
+               core_multiplier, core_ms, core_ms * core_multiplier)
+      }
+    '
+}
+
 run_expert() {
   local model=$1 role=$2 activation=$3 input_dim=$4 hidden_dim=$5
-  local batch_size=$6 sample=$7
+  local batch_size=$6 core_multiplier=$7 sample=$8
   run_sample "$model" expert "$role" "$sample" \
-    ./build/example/moe/test_expert --parameters "$PARAMETERS" \
+    run_expert_with_multiplier "$batch_size" "$core_multiplier" \
+    "$BUILD_DIR/example/moe/test_expert" --parameters "$PARAMETERS" \
     --activation "$activation" --input-dim "$input_dim" \
     --hidden-dim "$hidden_dim" --output-dim "$input_dim" \
     --batch-size "$batch_size"
@@ -192,19 +232,31 @@ run_expert() {
 
 SAMPLES=(01)
 
-progress "FORMAL MAIN RESULT MISSING-POINT BENCHMARK BEGIN gpu_uuid=$EXPECTED_GPU_UUID samples=${#SAMPLES[@]} methods=comparison-reuse+ccmm,ranking-independent+naive"
+progress "FORMAL MAIN RESULT MISSING-POINT BENCHMARK BEGIN gpu_uuid=$EXPECTED_GPU_UUID samples=${#SAMPLES[@]} models=$MODELS build_dir=$BUILD_DIR parameters=$PARAMETERS methods=comparison-reuse+ccmm,ranking-independent+naive"
 
 for sample in "${SAMPLES[@]}"; do
-  run_expert qwen regular swiglu 2048 1408 16 "$sample"
-  run_expert qwen shared swiglu 2048 5632 128 "$sample"
-  run_expert deepseek regular swiglu 2048 1408 32 "$sample"
-  run_expert deepseek shared swiglu 2048 1408 128 "$sample"
-  run_expert gpt_style regular gelu 768 3072 32 "$sample"
-  run_expert granite regular swiglu 1024 512 64 "$sample"
+  if model_enabled qwen; then
+    run_expert qwen regular swiglu 2048 1408 16 1 "$sample"
+    run_expert qwen shared swiglu 2048 5632 128 1 "$sample"
+  fi
+  if model_enabled deepseek; then
+    # Rank-blocked DeepSeek has two physical B16 blocks per semantic expert.
+    run_expert deepseek regular swiglu 2048 1408 16 2 "$sample"
+    run_expert deepseek shared swiglu 2048 1408 128 1 "$sample"
+  fi
+  if model_enabled gpt_style; then
+    run_expert gpt_style regular gelu 768 3072 32 1 "$sample"
+  fi
+  if model_enabled granite; then
+    run_expert granite regular swiglu 1024 512 64 1 "$sample"
+  fi
 done
 
 for model_spec in 'gpt_style 8 1 768' 'granite 32 8 1024'; do
   read -r model experts top_k hidden_size <<< "$model_spec"
+  if ! model_enabled "$model"; then
+    continue
+  fi
   for sample in "${SAMPLES[@]}"; do
     run_frontend "$model" "$experts" "$top_k" "$hidden_size" "$sample"
     run_routing "$model" comparison-reuse "$experts" "$top_k" "$sample"

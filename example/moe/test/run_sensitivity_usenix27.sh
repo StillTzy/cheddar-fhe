@@ -106,6 +106,9 @@ record_reuse() {
   local target_dir=$3
   local source_log=$4
   local note=$5
+  local core_multiplier=${6:-1}
+  local physical_batch=${7:-NA}
+  local logical_batch=${8:-NA}
   local manifest="$target_dir/sample_01.reuse"
 
   if [[ -f "$manifest" ]]; then
@@ -123,6 +126,31 @@ record_reuse() {
     printf 'source_component=%s\n' "$component"
     printf 'source_method=%s\n' "$method"
     printf 'note=%s\n' "$note"
+    if [[ $component == expert ]]; then
+      local source_core_ms semantic_core_ms
+      source_core_ms="$(
+        awk '
+          /^\[Timing\] / {
+            for (field = 1; field <= NF; ++field) {
+              if ($field ~ /^core_ms=/) {
+                split($field, parts, "=")
+                value = parts[2]
+              }
+            }
+          }
+          END { if (value == "") exit 1; print value }
+        ' "$source_log"
+      )"
+      semantic_core_ms="$(
+        awk -v core_ms="$source_core_ms" -v multiplier="$core_multiplier" \
+          'BEGIN { printf "%.6f", core_ms * multiplier }'
+      )"
+      printf 'logical_batch=%s\n' "$logical_batch"
+      printf 'physical_batch=%s\n' "$physical_batch"
+      printf 'core_multiplier=%s\n' "$core_multiplier"
+      printf 'per_evaluation_core_ms=%s\n' "$source_core_ms"
+      printf 'per_semantic_expert_core_ms=%s\n' "$semantic_core_ms"
+    fi
   } > "$manifest"
   progress "REUSE component=$component method=$method source=$source_log manifest=$manifest"
 }
@@ -223,13 +251,56 @@ run_sparse() {
     --hidden-size 2048 --warmup 1 --runs 1
 }
 
+run_expert_with_multiplier() {
+  local logical_batch=$1
+  local physical_batch=$2
+  local core_multiplier=$3
+  shift 3
+
+  "$@" | awk -v logical_batch="$logical_batch" \
+    -v physical_batch="$physical_batch" \
+    -v core_multiplier="$core_multiplier" '
+      { print }
+      /^\[Timing\] / {
+        for (field = 1; field <= NF; ++field) {
+          if ($field ~ /^core_ms=/) {
+            split($field, parts, "=")
+            core_ms = parts[2]
+          }
+        }
+      }
+      /^\[Result\] numerical_correctness=PASS/ { correctness_pass = 1 }
+      END {
+        if (core_ms == "" || !correctness_pass) {
+          print "Expert aggregate could not find a valid core timing" \
+            > "/dev/stderr"
+          exit 3
+        }
+        printf("[ExpertAggregate] logical_batch=%d physical_batch=%d " \
+               "core_multiplier=%d per_evaluation_core_ms=%.6f " \
+               "per_semantic_expert_core_ms=%.6f result=PASS\n",
+               logical_batch, physical_batch, core_multiplier, core_ms,
+               core_ms * core_multiplier)
+      }
+    '
+}
+
 run_expert() {
-  local batch_size=$1
-  local target="$RAW_ROOT/expert/B${batch_size}/regular"
+  local logical_batch=$1
+  local physical_batch=$logical_batch
+  if (( physical_batch > 16 )); then
+    physical_batch=16
+  fi
+  local core_multiplier=$((
+    (logical_batch + physical_batch - 1) / physical_batch
+  ))
+  local target="$RAW_ROOT/expert/B${logical_batch}/regular"
   run_sample expert regular "$target" \
+    run_expert_with_multiplier "$logical_batch" "$physical_batch" \
+    "$core_multiplier" \
     ./build/example/moe/test_expert --parameters "$PARAMETERS" \
     --activation swiglu --input-dim 2048 --hidden-dim 1408 \
-    --output-dim 2048 --batch-size "$batch_size"
+    --output-dim 2048 --batch-size "$physical_batch"
 }
 
 progress "FORMAL SENSITIVITY BENCHMARK BEGIN gpu_uuid=$EXPECTED_GPU_UUID samples=1 methods=comparison-reuse+ccmm,ranking-independent+naive"
@@ -287,29 +358,29 @@ for point in "${POINTS[@]}"; do
   done
 done
 
-# The two sweeps require only five unique physical expert batches. Reuse B=16
-# and B=32 from the main-result run. Reuse B=128 only if a valid source becomes
-# available; otherwise attempt B=8, B=64, and B=128 once each.
+# Rank-blocked Expert execution uses B=16 blocks. Logical B=32/64/128 cells
+# therefore reuse one measured B=16 core with multipliers 2/4/8.
 for batch_size in 8 16 32 64 128; do
   source_log=
   note=
-  case "$batch_size" in
-    16)
-      source_log="$MAIN_SOURCE_ROOT/raw/main/qwen/expert/regular/sample_01.log"
-      note="exact SwiGLU D=2048,H=1408,B=16 regular-expert primitive"
-      ;;
-    32)
-      source_log="$MAIN_SOURCE_ROOT/raw/main/deepseek/expert/regular/sample_01.log"
-      note="exact SwiGLU D=2048,H=1408,B=32 regular-expert primitive"
-      ;;
-    128)
-      source_log="$MAIN_SOURCE_ROOT/raw/main/deepseek/expert/shared/sample_01.log"
-      note="same SwiGLU D=2048,H=1408,B=128 primitive; source role is shared"
-      ;;
-  esac
+  physical_batch=$batch_size
+  if (( physical_batch > 16 )); then
+    physical_batch=16
+  fi
+  core_multiplier=$((
+    (batch_size + physical_batch - 1) / physical_batch
+  ))
+  if (( batch_size >= 16 )); then
+    source_log="$MAIN_SOURCE_ROOT/raw/main/qwen/expert/regular/sample_01.log"
+    if [[ ! -f $source_log ]]; then
+      source_log="$RAW_ROOT/expert/B16/regular/sample_01.log"
+    fi
+    note="rank-blocked SwiGLU D=2048,H=1408 logical B=$batch_size uses B=$physical_batch core x$core_multiplier"
+  fi
   target="$RAW_ROOT/expert/B${batch_size}/regular"
   if [[ -n $source_log ]] &&
-     record_reuse expert regular "$target" "$source_log" "$note"; then
+     record_reuse expert regular "$target" "$source_log" "$note" \
+       "$core_multiplier" "$physical_batch" "$batch_size"; then
     continue
   fi
   run_expert "$batch_size"
