@@ -67,10 +67,12 @@ write_reuse_manifest() {
     $'qwen,deepseek\t64,128,256\tdispatch,combine\t20260807T091929Z_dispatch_combine_c7b2638dfce8\tmeasured_cheddar\tCCMM two-process medians' \
     $'qwen\t64\tregular_expert\t20260808T_sensitivity_20260808T084801Z B=8\tmeasured_cheddar\tD=2048,H=1408,SwiGLU' \
     $'qwen\t128\tregular_expert\t20260808T_main_dc1847a8d7c2 B=16\tmeasured_cheddar\tD=2048,H=1408,SwiGLU' \
-    $'qwen\t256\tregular_expert\t20260808T_main_dc1847a8d7c2 B=32\tmeasured_cheddar\tD=2048,H=1408,SwiGLU' \
-    $'deepseek\t64\tregular_expert\t20260808T_main_dc1847a8d7c2 B=16\tmeasured_cheddar\tD=2048,H=1408,SwiGLU' \
-    $'deepseek\t128\tregular_expert\t20260808T_main_dc1847a8d7c2 B=32\tmeasured_cheddar\tD=2048,H=1408,SwiGLU' \
-    $'qwen,deepseek\t256,512\tregular_expert\tdocs/round1/usenix27_sensitivity_results.md B=64/B=128\tderived_oom_scale\tnot a measured Cheddar timing' \
+    $'qwen\t256\tregular_expert\t20260808T_main_dc1847a8d7c2 qwen B=16\tderived_rank_blocks\tD=2048,H=1408,SwiGLU; B16 core x2' \
+    $'qwen\t512\tregular_expert\t20260808T_main_dc1847a8d7c2 qwen B=16\tderived_rank_blocks\tD=2048,H=1408,SwiGLU; B16 core x4' \
+    $'deepseek\t64\tregular_expert\t20260808T_main_dc1847a8d7c2 qwen B=16\tmeasured_cheddar\tD=2048,H=1408,SwiGLU; same physical geometry' \
+    $'deepseek\t128\tregular_expert\t20260808T_main_dc1847a8d7c2 qwen B=16\tderived_rank_blocks\tD=2048,H=1408,SwiGLU; B16 core x2' \
+    $'deepseek\t256\tregular_expert\t20260808T_main_dc1847a8d7c2 qwen B=16\tderived_rank_blocks\tD=2048,H=1408,SwiGLU; B16 core x4' \
+    $'deepseek\t512\tregular_expert\t20260808T_main_dc1847a8d7c2 qwen B=16\tderived_rank_blocks\tD=2048,H=1408,SwiGLU; B16 core x8' \
     $'qwen,deepseek\t128\tshared_expert\t20260808T_main_dc1847a8d7c2\tderived_oom_scale\tstandalone encrypted runs OOM before core timing' \
     > "$manifest"
 }
