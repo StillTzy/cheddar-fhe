@@ -10,8 +10,8 @@ RUN_ROOT=${1%/}
 RAW_ROOT="$RUN_ROOT/raw/main"
 COMMAND_LOG="$RUN_ROOT/commands.log"
 PROGRESS_LOG="$RUN_ROOT/metadata/benchmark-progress.log"
-BUILD_DIR=${BUILD_DIR:-build}
-PARAMETERS=${PARAMETERS:-parameters/bootparam_40_64bit.json}
+BUILD_DIR=${BUILD_DIR:-build-moe32}
+PARAMETERS=${PARAMETERS:-parameters/bootparam_40.json}
 MODELS=${MODELS:-qwen,deepseek,gpt_style,granite}
 : "${EXPECTED_GPU_UUID:?Set EXPECTED_GPU_UUID to the physical GPU UUID}"
 

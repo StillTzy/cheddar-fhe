@@ -12,10 +12,10 @@ The reusable components currently cover:
 - a final-decrypt-only Dispatch -> GELU Expert -> Combine integration test.
 
 All encrypted examples use polynomial degree `2^16` (`32768` CKKS slots).
-The default 64-bit build uses `parameters/bootparam_40_64bit.json`. A 32-bit
-build uses `parameters/bootparam_40.json`, including its 25/30-bit-prime
-rational-rescaling schedule. Logical model widths are planned through the
-shared MoE layout, including the physical padding required by each method.
+The default 32-bit build uses `parameters/bootparam_40.json`, including its
+25/30-bit-prime rational-rescaling schedule. Logical model widths are planned
+through the shared MoE layout, including the physical padding required by each
+method.
 
 The ciphertext layouts and the `15 -> 15 -> 27` composite sign polynomial are
 kept consistent with the source implementation. Cheddar `LinearTransform`,
@@ -63,8 +63,8 @@ cmake -S . -B build \
 cmake --build build --target test_softmax test_expert test_expert_pipeline -j32
 ```
 
-To build the MoE targets on Cheddar's 32-bit RNS path, use a separate build
-directory so 32-bit and 64-bit binaries cannot be confused:
+To make the 32-bit selection explicit and keep it separate from a 64-bit
+comparison build, use a dedicated build directory:
 
 ```bash
 cmake -S . -B build-moe32 \
@@ -77,10 +77,10 @@ cmake -S . -B build-moe32 \
 cmake --build build-moe32 --target test_softmax test_routing -j32
 ```
 
-`MOE_WORD_BITS` defaults to `64` for compatibility with the migrated
-implementation and existing experiment runners. Changing only `--parameters`
-does not change the arithmetic width; select `MOE_WORD_BITS` at configure time
-and use the matching parameter file.
+`MOE_WORD_BITS` defaults to `32`. Existing configured build directories retain
+their cached selection. Changing only `--parameters` does not change the
+arithmetic width; select `MOE_WORD_BITS` at configure time and use the matching
+parameter file.
 
 Build the dispatch or combine example by selecting its target instead:
 

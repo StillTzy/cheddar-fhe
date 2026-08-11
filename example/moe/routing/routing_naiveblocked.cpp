@@ -145,7 +145,7 @@ class NaiveBlockedRoutingEngine::Impl {
     stage1_sign_.Prepare(pairwise_input_level, pairwise_input_scale);
     stage2_sign_.Prepare(pairwise_input_level, pairwise_input_scale);
     indicator_sign_.Prepare(fresh_level_ - 1, fresh_scale_);
-    topk_sign_.Prepare(8, fresh_scale_);
+    topk_sign_.Prepare(fresh_level_ - 2, fresh_scale_);
 
     stage1_diff_ = std::make_unique<PreparedTransform>(
         context_, BuildStage1Diff(config_), fresh_level_);
@@ -491,9 +491,12 @@ class NaiveBlockedRoutingEngine::Impl {
   std::vector<Complex> RowZeroScale() const {
     auto message = ZeroMessage(config_.num_slots);
     const std::size_t cube = config_.sequence_length * config_.sequence_length;
-    // Scale the whole rank-indicator coordinate system, including thresholds
-    // and band width, so its signs remain in the validated approximation domain.
-    const double scale = 0.5 / static_cast<double>(config_.sequence_length);
+    // Rational rescaling makes the 32-bit bootstrap gain track the ratio
+    // GetScale(end) / base_scale. Compensate while normalizing the win count.
+    const double boot_gain = fresh_scale_ / context_->param_.base_scale_;
+    const double scale = 0.5 /
+                         (static_cast<double>(config_.sequence_length) *
+                          boot_gain);
     for (std::size_t expert = 0; expert < config_.stage2_experts_per_ct;
          ++expert) {
       for (std::size_t token = 0; token < config_.sequence_length; ++token) {
@@ -556,7 +559,8 @@ class NaiveBlockedRoutingEngine::Impl {
 
     const int pairwise_output_level =
         stage1_sign_.OutputLevel(pairwise_input_level);
-    const int topk_output_level = topk_sign_.OutputLevel(8);
+    const int topk_output_level =
+        topk_sign_.OutputLevel(fresh_level_ - 2);
     const int indicator_input_level = fresh_level_ - 1;
     const int indicator_output_level =
         indicator_sign_.OutputLevel(indicator_input_level);

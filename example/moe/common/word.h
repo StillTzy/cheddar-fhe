@@ -5,7 +5,7 @@
 namespace cheddar::moe {
 
 #ifndef CHEDDAR_MOE_WORD_BITS
-#define CHEDDAR_MOE_WORD_BITS 64
+#define CHEDDAR_MOE_WORD_BITS 32
 #endif
 
 #if CHEDDAR_MOE_WORD_BITS == 32

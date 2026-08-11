@@ -32,7 +32,9 @@ class JiangColumnPackingEngine<word>::Impl {
           "JiangColumnPackingEngine has invalid dimensions or level");
     }
     powers.resize(dimension);
-    const double mask_scale = context->param_.GetRescalePrimeProd(input_level);
+    // Match Context::LevelDown's encoded-one scale so power zero and the
+    // masked/rotated powers naturally have identical scales after rescaling.
+    const double mask_scale = context->param_.GetScale(input_level);
     for (std::size_t power = 1; power < dimension; ++power) {
       std::vector<Complex> left_nonwrap(slots, Complex{0.0, 0.0});
       std::vector<Complex> left_wrap(slots, Complex{0.0, 0.0});
@@ -154,7 +156,8 @@ JiangColumnPackingEngine<word>::ComputeLhsOperands(
     Ct sum;
     context->Add(sum, nonwrap, wrap);
     context->Rescale(operands.powers[power], sum);
-    operands.powers[power].SetScale(sigma_left.GetScale());
+    context->AssertSameScale(operands.powers.front(),
+                             operands.powers[power]);
   }
   return operands;
 }
@@ -198,7 +201,8 @@ JiangColumnPackingEngine<word>::ComputeRhsOperands(
     Ct sum;
     context->Add(sum, nonwrap, wrap);
     context->Rescale(operands.powers[power], sum);
-    operands.powers[power].SetScale(tau_right.GetScale());
+    context->AssertSameScale(operands.powers.front(),
+                             operands.powers[power]);
   }
   return operands;
 }
@@ -234,6 +238,8 @@ void JiangColumnPackingEngine<word>::EvaluatePrepared(
             "JiangColumnPackingEngine prepared operand level mismatch");
       }
       context->AssertSameScale(lhs.powers[power], rhs.powers[power]);
+      context->AssertSameScale(lhs.powers.front(), lhs.powers[power]);
+      context->AssertSameScale(rhs.powers.front(), rhs.powers[power]);
       lhs_batch.push_back(&lhs.powers[power]);
       rhs_batch.push_back(&rhs.powers[power]);
     }

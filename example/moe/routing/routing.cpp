@@ -296,11 +296,13 @@ StripedMatrix MakeStage2ValidRightSumMatrix(
 
 StripedMatrix MakeStage2RankInputMatrix(const RoutingConfig& config,
                                         std::size_t ciphertext,
-                                        std::size_t rank_block) {
+                                        std::size_t rank_block,
+                                        double bootstrap_gain_correction) {
   MatrixBuilder builder(static_cast<int>(config.num_slots));
   const std::size_t size = config.Stage2BlockSize();
   const std::size_t cube_size = config.Stage2BlockSlots();
-  const double scale = 0.5 / static_cast<double>(config.sequence_length);
+  const double scale = 0.5 * bootstrap_gain_correction /
+                       static_cast<double>(config.sequence_length);
   for (std::size_t local_block = 0;
        local_block < config.Stage2LogicalBlockCount(ciphertext);
        ++local_block) {
@@ -832,13 +834,18 @@ class RoutingEngine::Impl {
       }
     }
     rank_input_transforms_.reserve(stage2_cts * config_.NumRankBlocks());
+    // Rational rescaling makes the 32-bit bootstrap gain track the ratio
+    // GetScale(end) / base_scale. Correct it while normalizing win counts.
+    const double bootstrap_gain_correction =
+        context_->param_.base_scale_ / fresh_scale;
     for (std::size_t ciphertext = 0; ciphertext < stage2_cts; ++ciphertext) {
       for (std::size_t rank_block = 0;
            rank_block < config_.NumRankBlocks(); ++rank_block) {
         rank_input_transforms_.push_back(
             std::make_unique<PreparedTransform>(
                 context_,
-                MakeStage2RankInputMatrix(config_, ciphertext, rank_block),
+                MakeStage2RankInputMatrix(config_, ciphertext, rank_block,
+                                          bootstrap_gain_correction),
                 fresh_level));
       }
     }

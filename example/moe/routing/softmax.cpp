@@ -176,6 +176,7 @@ class GroupedSoftmax::Impl {
     }
     input_level = level;
     input_scale = scale;
+    ops.PrepareLevelDownConstants(input_level);
     context->PrepareEvalMod();
     context->PrepareEvalSpecialFFT(
         static_cast<int>(config.num_slots), BootVariant::kImaginaryRemoving);
@@ -331,10 +332,27 @@ class GroupedSoftmax::Impl {
 
   Ct Multiply(const Ct& left, const Ct& right,
               SoftmaxBreakdown& timing) const {
-    const int level =
-        std::min(utils::Level(*context, left), utils::Level(*context, right));
+    const int left_level = utils::Level(*context, left);
+    const int right_level = utils::Level(*context, right);
+    const int level = std::min(left_level, right_level);
+
+    const Ct* aligned_left = &left;
+    const Ct* aligned_right = &right;
+    Ct lowered_left;
+    Ct lowered_right;
+    if (!context->IsMultUnsafeCompatible(left_level, level)) {
+      context->Copy(lowered_left, left);
+      ops.LevelDownInplace(lowered_left, level);
+      aligned_left = &lowered_left;
+    }
+    if (!context->IsMultUnsafeCompatible(right_level, level)) {
+      context->Copy(lowered_right, right);
+      ops.LevelDownInplace(lowered_right, level);
+      aligned_right = &lowered_right;
+    }
+
     Ct product;
-    context->MultUnsafe(product, left, right, level);
+    context->MultUnsafe(product, *aligned_left, *aligned_right, level);
     Ct result;
     context->RelinearizeRescale(result, product,
                                 interface.GetMultiplicationKey());
