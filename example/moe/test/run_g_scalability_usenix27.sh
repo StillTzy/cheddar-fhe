@@ -63,14 +63,14 @@ write_reuse_manifest() {
     $'model\tgroup_size\tcomponent\tsource\tprovenance\tnote' \
     $'qwen,deepseek\t64,128,256\tfrontend\t20260806T123816Z_c7b2638dfce8_routing\tmeasured_cheddar\tE_layout=64 frontend; independent of K' \
     $'qwen,deepseek\t64,128\trouting\t20260806T123816Z_c7b2638dfce8_routing\tmeasured_cheddar\tcomparison-reuse core plus shared frontend' \
-    $'qwen,deepseek\t256\trouting\tdocs/usenix27_routing_microbenchmark_results.md\tderived_oom_scale\tkept only as an audit fallback; the new run retries this point' \
+    $'qwen,deepseek\t256\trouting\tdocs/round1/usenix27_routing_microbenchmark_results.md\tderived_oom_scale\tkept only as an audit fallback; the new run retries this point' \
     $'qwen,deepseek\t64,128,256\tdispatch,combine\t20260807T091929Z_dispatch_combine_c7b2638dfce8\tmeasured_cheddar\tCCMM two-process medians' \
     $'qwen\t64\tregular_expert\t20260808T_sensitivity_20260808T084801Z B=8\tmeasured_cheddar\tD=2048,H=1408,SwiGLU' \
     $'qwen\t128\tregular_expert\t20260808T_main_dc1847a8d7c2 B=16\tmeasured_cheddar\tD=2048,H=1408,SwiGLU' \
     $'qwen\t256\tregular_expert\t20260808T_main_dc1847a8d7c2 B=32\tmeasured_cheddar\tD=2048,H=1408,SwiGLU' \
     $'deepseek\t64\tregular_expert\t20260808T_main_dc1847a8d7c2 B=16\tmeasured_cheddar\tD=2048,H=1408,SwiGLU' \
     $'deepseek\t128\tregular_expert\t20260808T_main_dc1847a8d7c2 B=32\tmeasured_cheddar\tD=2048,H=1408,SwiGLU' \
-    $'qwen,deepseek\t256,512\tregular_expert\tdocs/usenix27_sensitivity_results.md B=64/B=128\tderived_oom_scale\tnot a measured Cheddar timing' \
+    $'qwen,deepseek\t256,512\tregular_expert\tdocs/round1/usenix27_sensitivity_results.md B=64/B=128\tderived_oom_scale\tnot a measured Cheddar timing' \
     $'qwen,deepseek\t128\tshared_expert\t20260808T_main_dc1847a8d7c2\tderived_oom_scale\tstandalone encrypted runs OOM before core timing' \
     > "$manifest"
 }
