@@ -240,7 +240,8 @@ int main(int argc, char** argv) {
   try {
     std::string activation = "gelu";
     std::string parameter_path =
-        std::string(MOE_PARAMETER_DIR) + "/bootparam_40_64bit.json";
+        std::string(MOE_PARAMETER_DIR) + "/" +
+        cheddar::moe::kDefaultParameterFilename;
     ExpertConfig config;
     int input_level = 4;
     bool check_layout = false;

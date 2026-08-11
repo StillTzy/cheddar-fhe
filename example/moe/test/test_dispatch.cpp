@@ -733,7 +733,8 @@ struct Options {
   bool check_layout = false;
   bool profile_stages = false;
   std::string parameters =
-      std::string(MOE_PARAMETER_DIR) + "/bootparam_40_64bit.json";
+      std::string(MOE_PARAMETER_DIR) + "/" +
+      cheddar::moe::kDefaultParameterFilename;
   std::string debug_dir;
   std::size_t warmup = 1;
   std::size_t runs = 5;

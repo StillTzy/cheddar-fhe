@@ -294,7 +294,8 @@ int main(int argc, char** argv) {
   std::size_t model_experts = config.num_experts;
   std::string capacity_factor = "2";
   std::string parameter_path =
-      std::string(MOE_PARAMETER_DIR) + "/bootparam_40_64bit.json";
+      std::string(MOE_PARAMETER_DIR) + "/" +
+      cheddar::moe::kDefaultParameterFilename;
   bool check_layout = false;
   bool random_scores = false;
   bool debug_values = false;

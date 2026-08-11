@@ -36,6 +36,21 @@ class _Block:
         self.shared_expert_gate = _ZeroGate()
 
 
+class _DeepSeekGate(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.eye(4))
+
+
+class _DeepSeekBlock:
+    def __init__(self) -> None:
+        self.gate = _DeepSeekGate()
+        self.experts = torch.nn.ModuleList(
+            [_ScaleExpert(float(index + 1)) for index in range(4)]
+        )
+        self.shared_experts = _ScaleExpert(0.5)
+
+
 class _HardComparison:
     def compare(
         self, values: torch.Tensor, _diagnostics: dict[str, float]
@@ -65,9 +80,7 @@ def _protocol(mode: str, candidates: dict[str, _HardComparison] | None = None):
 class PerSampleGroupingTest(unittest.TestCase):
     def test_batch_matches_independent_question_routing(self) -> None:
         block = _Block()
-        hidden = torch.tensor(
-            [[[10.0, 0.0, 0.0, 0.0]], [[9.0, 0.0, 0.0, 0.0]]]
-        )
+        hidden = torch.tensor([[[10.0, 0.0, 0.0, 0.0]], [[9.0, 0.0, 0.0, 0.0]]])
 
         batched = _protocol("exact")
         batched.set_active_token_mask(torch.ones((2, 1), dtype=torch.bool))
@@ -82,9 +95,7 @@ class PerSampleGroupingTest(unittest.TestCase):
                 output, _ = independent.forward_block(block, sample[None, ...])
             independent_outputs.append(output[0])
 
-        self.assertTrue(
-            torch.allclose(batch_output, torch.stack(independent_outputs))
-        )
+        self.assertTrue(torch.allclose(batch_output, torch.stack(independent_outputs)))
         self.assertTrue(torch.all(batch_output[:, 0, 0] > 0))
         self.assertEqual(batched.diagnostics["tail_group_execution_count"], 2)
 
@@ -105,6 +116,31 @@ class PerSampleGroupingTest(unittest.TestCase):
 
         self.assertEqual(tuple(masks.shape), (1, 4, 1, 2))
         self.assertEqual(torch.count_nonzero(masks[..., 1]).item(), 0)
+
+    def test_deepseek_adapter_uses_linear_gate_and_shared_experts(self) -> None:
+        block = _DeepSeekBlock()
+        hidden = torch.tensor([[[10.0, 0.0, 0.0, 0.0], [0.0, 10.0, 0.0, 0.0]]])
+        protocol = BalancedRoutingProtocol(
+            group_size=2,
+            capacity=2,
+            expert_count=4,
+            padded_expert_count=4,
+            top_k=1,
+            candidates={},
+            model_family="deepseek",
+        )
+        protocol.mode = "exact"
+        protocol.set_active_token_mask(torch.ones((1, 2), dtype=torch.bool))
+
+        with torch.inference_mode():
+            output, logits = protocol.forward_block(block, hidden)
+
+        scores = torch.softmax(logits, dim=1, dtype=torch.float32)
+        routed_scales = torch.stack(
+            (scores[0, 0] + 0.5, 2.0 * scores[1, 1] + 0.5)
+        ).reshape(1, 2, 1)
+        expected = hidden * routed_scales
+        self.assertTrue(torch.allclose(output, expected))
 
 
 if __name__ == "__main__":

@@ -95,5 +95,6 @@ foreach(target
   target_compile_options(${target} PRIVATE -Wall -O3)
   target_compile_definitions(${target} PRIVATE
     MOE_PARAMETER_DIR="${CMAKE_SOURCE_DIR}/parameters"
+    CHEDDAR_MOE_WORD_BITS=${MOE_WORD_BITS}
   )
 endforeach()

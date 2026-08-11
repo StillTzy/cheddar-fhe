@@ -573,7 +573,8 @@ bool Verify(const CryptoEnvironment& environment, const RoutingConfig& config,
 int main(int argc, char** argv) {
   try {
     std::string parameter_path =
-        std::string(MOE_PARAMETER_DIR) + "/bootparam_40_64bit.json";
+        std::string(MOE_PARAMETER_DIR) + "/" +
+        cheddar::moe::kDefaultParameterFilename;
     std::string comparison_config_path;
     std::string debug_directory;
     std::string debug_filter;

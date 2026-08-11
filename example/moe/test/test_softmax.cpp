@@ -425,7 +425,8 @@ void PrintKeys(const cheddar::EvkRequest& request) {
 int main(int argc, char** argv) {
   try {
     std::string parameter_path =
-        std::string(MOE_PARAMETER_DIR) + "/bootparam_40_64bit.json";
+        std::string(MOE_PARAMETER_DIR) + "/" +
+        cheddar::moe::kDefaultParameterFilename;
     RoutingFrontendConfig config;
     bool check_layout = false;
     bool run_routing = true;

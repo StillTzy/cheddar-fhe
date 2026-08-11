@@ -23,36 +23,58 @@ def _multiple_choice(question: str, labels: list[str], choices: list[str]) -> st
     return f"Question: {question}\nChoices:\n{rendered}\nAnswer:"
 
 
-def _openbook(row: dict[str, Any]) -> tuple[str, int]:
+BenchmarkFields = tuple[str, int, list[str], list[str]]
+
+
+def _openbook(row: dict[str, Any]) -> BenchmarkFields:
     labels = list(row["choices"]["label"])
     choices = list(row["choices"]["text"])
-    return _multiple_choice(row["question_stem"], labels, choices), labels.index(
-        row["answerKey"]
+    question = row["question_stem"]
+    return (
+        _multiple_choice(question, labels, choices),
+        labels.index(row["answerKey"]),
+        [question] * len(choices),
+        [" " + choice for choice in choices],
     )
 
 
-def _arc(row: dict[str, Any]) -> tuple[str, int]:
+def _arc(row: dict[str, Any]) -> BenchmarkFields:
     labels = list(row["choices"]["label"])
     choices = list(row["choices"]["text"])
-    return _multiple_choice(row["question"], labels, choices), labels.index(
-        row["answerKey"]
+    question = row["question"]
+    context = f"Question: {question}\nAnswer:"
+    return (
+        _multiple_choice(question, labels, choices),
+        labels.index(row["answerKey"]),
+        [context] * len(choices),
+        [" " + choice for choice in choices],
     )
 
 
-def _piqa(row: dict[str, Any]) -> tuple[str, int]:
-    return _multiple_choice(row["goal"], ["A", "B"], [row["sol1"], row["sol2"]]), int(
-        row["label"]
+def _piqa(row: dict[str, Any]) -> BenchmarkFields:
+    choices = [row["sol1"], row["sol2"]]
+    context = f"Question: {row['goal']}\nAnswer:"
+    return (
+        _multiple_choice(row["goal"], ["A", "B"], choices),
+        int(row["label"]),
+        [context] * len(choices),
+        [" " + choice for choice in choices],
     )
 
 
-def _winogrande(row: dict[str, Any]) -> tuple[str, int]:
+def _winogrande(row: dict[str, Any]) -> BenchmarkFields:
     question = row["sentence"].replace("_", "____")
-    return _multiple_choice(
-        question, ["A", "B"], [row["option1"], row["option2"]]
-    ), int(row["answer"]) - 1
+    prefix, suffix = row["sentence"].split("_", maxsplit=1)
+    options = [row["option1"], row["option2"]]
+    return (
+        _multiple_choice(question, ["A", "B"], options),
+        int(row["answer"]) - 1,
+        [prefix + option for option in options],
+        [suffix] * len(options),
+    )
 
 
-DATASETS: dict[str, tuple[str, str, Callable[[dict[str, Any]], tuple[str, int]]]] = {
+DATASETS: dict[str, tuple[str, str, Callable[[dict[str, Any]], BenchmarkFields]]] = {
     "openbookqa": ("allenai/openbookqa", "main", _openbook),
     "arc_challenge": ("allenai/ai2_arc", "ARC-Challenge", _arc),
     "piqa": ("ybisk/piqa", "plain_text", _piqa),
@@ -89,6 +111,24 @@ def _get_json(url: str, timeout: float) -> dict[str, Any]:
         try:
             with urlopen(url, timeout=timeout) as response:
                 return json.load(response)
+        except HTTPError as error:
+            if error.code != 429 and error.code < 500:
+                raise
+            if attempt == 4:
+                raise
+            time.sleep(2**attempt)
+        except (URLError, TimeoutError):
+            if attempt == 4:
+                raise
+            time.sleep(2**attempt)
+    raise AssertionError("unreachable")
+
+
+def _get_bytes(url: str, timeout: float) -> bytes:
+    for attempt in range(5):
+        try:
+            with urlopen(url, timeout=timeout) as response:
+                return response.read()
         except HTTPError as error:
             if error.code != 429 and error.code < 500:
                 raise
@@ -141,8 +181,7 @@ def _sample_blocks(total: int, count: int, seed: int) -> list[tuple[int, int]]:
 def _sample_piqa_rows(
     split: str, count: int | None, seed: int, timeout: float
 ) -> list[tuple[int, dict[str, Any]]]:
-    with urlopen(PIQA_TRAIN_URL, timeout=timeout) as response:
-        archive = response.read()
+    archive = _get_bytes(PIQA_TRAIN_URL, timeout)
     SOURCE_ARCHIVES["ybisk/piqa"] = {
         "url": PIQA_TRAIN_URL,
         "sha256": hashlib.sha256(archive).hexdigest(),
@@ -153,9 +192,7 @@ def _sample_piqa_rows(
         if source_name is None:
             raise ValueError(f"PIQA split {split!r} has no public labels")
         input_rows = (
-            bundle.read(prefix + f"{source_name}.jsonl")
-            .decode("utf-8")
-            .splitlines()
+            bundle.read(prefix + f"{source_name}.jsonl").decode("utf-8").splitlines()
         )
         labels = (
             bundle.read(prefix + f"{source_name}-labels.lst")
@@ -243,9 +280,7 @@ def _all_rows(
         payload = _get_json(
             f"https://datasets-server.huggingface.co/rows?{query}", timeout
         )
-        result.extend(
-            (int(item["row_idx"]), item["row"]) for item in payload["rows"]
-        )
+        result.extend((int(item["row_idx"]), item["row"]) for item in payload["rows"])
     if [row_index for row_index, _row in result] != list(range(total)):
         raise RuntimeError(f"full {repo_id}/{config}/{split} row order is incomplete")
     random.Random(seed).shuffle(result)
@@ -301,7 +336,7 @@ def main() -> None:
                 args.api_timeout,
             )
         for ordinal, (row_index, row) in enumerate(selected):
-            prompt, answer_index = formatter(row)
+            prompt, answer_index, choice_contexts, choice_continuations = formatter(row)
             stable_id = hashlib.sha256(
                 f"{repo_id}:{revision}:{source_split}:{row_index}".encode("utf-8")
             ).hexdigest()[:20]
@@ -319,6 +354,8 @@ def main() -> None:
                         else _search_split(ordinal, args.samples_per_dataset)
                     ),
                     "prompt": prompt,
+                    "choice_contexts": choice_contexts,
+                    "choice_continuations": choice_continuations,
                     "answer_index": answer_index,
                 }
             )

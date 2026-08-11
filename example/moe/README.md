@@ -11,9 +11,11 @@ The reusable components currently cover:
 - degree-127 GELU and SwiGLU Expert FFNs; and
 - a final-decrypt-only Dispatch -> GELU Expert -> Combine integration test.
 
-All encrypted examples use polynomial degree `2^16` (`32768` CKKS slots) and
-`parameters/bootparam_40_64bit.json`. Logical model widths are planned through
-the shared MoE layout, including the physical padding required by each method.
+All encrypted examples use polynomial degree `2^16` (`32768` CKKS slots).
+The default 64-bit build uses `parameters/bootparam_40_64bit.json`. A 32-bit
+build uses `parameters/bootparam_40.json`, including its 25/30-bit-prime
+rational-rescaling schedule. Logical model widths are planned through the
+shared MoE layout, including the physical padding required by each method.
 
 The ciphertext layouts and the `15 -> 15 -> 27` composite sign polynomial are
 kept consistent with the source implementation. Cheddar `LinearTransform`,
@@ -60,6 +62,25 @@ cmake -S . -B build \
   -DBUILD_MOE_EXAMPLE=ON
 cmake --build build --target test_softmax test_expert test_expert_pipeline -j32
 ```
+
+To build the MoE targets on Cheddar's 32-bit RNS path, use a separate build
+directory so 32-bit and 64-bit binaries cannot be confused:
+
+```bash
+cmake -S . -B build-moe32 \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=80 \
+  -DUSE_GMP=ON \
+  -DBUILD_UNITTEST=OFF \
+  -DBUILD_MOE_EXAMPLE=ON \
+  -DMOE_WORD_BITS=32
+cmake --build build-moe32 --target test_softmax test_routing -j32
+```
+
+`MOE_WORD_BITS` defaults to `64` for compatibility with the migrated
+implementation and existing experiment runners. Changing only `--parameters`
+does not change the arithmetic width; select `MOE_WORD_BITS` at configure time
+and use the matching parameter file.
 
 Build the dispatch or combine example by selecting its target instead:
 

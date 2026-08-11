@@ -1,6 +1,7 @@
 .ipynb_checkpoints
 build/
 build-transformer/
+build-moe32/
 dist-prepared/
 backup/
 .vscode/
@@ -17,3 +18,4 @@ CTestTestfile.cmake
 _deps
 *~
 /artifacts/
+logs/

@@ -1099,7 +1099,8 @@ cheddar::moe::RoutingConfig RoutingConfigFrom(const Config& config) {
 struct Options {
   Config config;
   std::string parameters =
-      std::string(MOE_PARAMETER_DIR) + "/bootparam_40_64bit.json";
+      std::string(MOE_PARAMETER_DIR) + "/" +
+      cheddar::moe::kDefaultParameterFilename;
   std::string method = "all";
   std::string debug_dir;
   bool integrated = false;
