@@ -9,6 +9,7 @@
 
 #include "UserInterface.h"
 #include "extension/BootContext.h"
+#include "common/layout.h"
 #include "common/word.h"
 
 namespace cheddar::moe {
@@ -21,6 +22,8 @@ struct DispatchConfig {
   std::size_t capacity_factor_numerator = 2;
   std::size_t capacity_factor_denominator = 1;
   std::size_t num_slots = 1U << 15;
+  SparseExpertLayoutPolicy expert_layout_policy =
+      SparseExpertLayoutPolicy::kAuto;
   // Optional physical rank capacity supplied by the semantic/layout planner.
   std::size_t top_t_override = 0;
 
@@ -37,9 +40,7 @@ struct DispatchConfig {
   std::size_t num_r_blocks = 0;
   std::size_t mask_blocks_per_ct = 0;
   std::size_t num_mask_cts = 0;
-  std::size_t dims_per_expert_ct = 0;
-  std::size_t num_expert_cts = 0;
-  std::size_t token_cts_per_expert_ct = 0;
+  SparseExpertLayoutPlan expert_layout;
 
   void Init();
   void Validate() const;
@@ -48,6 +49,7 @@ struct DispatchConfig {
   std::size_t SequentialHiddenStride() const;
   std::size_t SequentialTokensPerCiphertext() const;
   std::size_t NumSequentialTokenCiphertexts() const;
+  std::size_t TokenCiphertextsPerDimensionShard() const;
 };
 
 using RankAssignment = std::vector<std::vector<int>>;

@@ -7,6 +7,10 @@
 
 namespace cheddar::moe {
 
+std::size_t CCMMCombineExpertAdapterDiagonalCount(
+    const CombineConfig& config, std::size_t rank_block,
+    std::size_t dimension_group);
+
 class CCMMCombine {
  public:
   using Word = RoutingWord;

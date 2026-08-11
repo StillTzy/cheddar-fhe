@@ -540,7 +540,8 @@ ErrorStats VerifyDense(const Environment& env, const Config& config,
                        const std::vector<Ct>& output) {
   ErrorStats stats;
   double squared = 0.0;
-  const std::size_t expected_count = config.num_experts * config.num_expert_cts;
+  const std::size_t expected_count =
+      config.num_experts * config.expert_layout.ciphertexts_per_expert;
   if (output.size() != expected_count) {
     throw std::runtime_error("Dense output count mismatch: expected " +
                              std::to_string(expected_count) + ", got " +
@@ -554,11 +555,11 @@ ErrorStats VerifyDense(const Environment& env, const Config& config,
       const int token = assignment[expert][rank];
       double rank_max_abs = 0.0;
       for (std::size_t dim = 0; dim < config.hidden_size; ++dim) {
-        const std::size_t ct = dim / config.dims_per_expert_ct;
-        const std::size_t local = dim % config.dims_per_expert_ct;
-        const double actual = decoded[expert * config.num_expert_cts + ct]
-                                     [local * config.top_t + rank]
-                                         .real();
+        const auto [ct, slot] = config.expert_layout.Locate(dim, rank);
+        const double actual =
+            decoded[expert * config.expert_layout.ciphertexts_per_expert + ct]
+                   [slot]
+                       .real();
         ObserveActual(stats, actual);
         rank_max_abs = std::max(rank_max_abs, std::abs(actual));
         if (token < 0)
@@ -569,6 +570,15 @@ ErrorStats VerifyDense(const Environment& env, const Config& config,
           squared += error * error;
           stats.max_abs = std::max(stats.max_abs, std::abs(error));
           ++stats.checked;
+        }
+        const std::size_t active_top_t =
+            config.top_t_model == 0 ? config.top_t : config.top_t_model;
+        const std::size_t active_experts = config.num_experts_model == 0
+                                               ? config.num_experts
+                                               : config.num_experts_model;
+        if (rank >= active_top_t || expert >= active_experts) {
+          stats.padding_max =
+              std::max(stats.padding_max, std::abs(actual));
         }
       }
       FinishRankSupport(stats, token >= 0, rank_max_abs);
@@ -584,7 +594,8 @@ ErrorStats VerifyRotAccCompact(const Environment& env, const Config& config,
                                const std::vector<Ct>& output) {
   ErrorStats stats;
   double squared = 0.0;
-  const std::size_t expected_count = config.num_experts * config.num_expert_cts;
+  const std::size_t expected_count =
+      config.num_experts * config.expert_layout.ciphertexts_per_expert;
   if (output.size() != expected_count) {
     throw std::runtime_error("RotAcc compact output count mismatch: expected " +
                              std::to_string(expected_count) + ", got " +
@@ -601,13 +612,16 @@ ErrorStats VerifyRotAccCompact(const Environment& env, const Config& config,
       for (std::size_t dim = 0; dim < config.hidden_size; ++dim) {
         const std::size_t token_ct = dim / config.dims_per_ct;
         const std::size_t local_dim = dim % config.dims_per_ct;
-        const std::size_t expert_ct = token_ct / config.token_cts_per_expert_ct;
-        const std::size_t lane = token_ct % config.token_cts_per_expert_ct;
+        const std::size_t expert_ct =
+            token_ct / config.TokenCiphertextsPerDimensionShard();
+        const std::size_t lane =
+            token_ct % config.TokenCiphertextsPerDimensionShard();
         const std::size_t compact_dim =
-            local_dim * config.token_cts_per_expert_ct + lane;
+            local_dim * config.TokenCiphertextsPerDimensionShard() + lane;
         const double actual =
-            decoded[expert * config.num_expert_cts + expert_ct]
-                   [compact_dim * config.top_t + rank]
+            decoded[expert * config.expert_layout.ciphertexts_per_expert +
+                    expert_ct]
+                   [config.expert_layout.Slot(compact_dim, rank)]
                        .real();
         ObserveActual(stats, actual);
         rank_max_abs = std::max(rank_max_abs, std::abs(actual));
@@ -727,6 +741,164 @@ std::vector<Ct> MakeRoutingMasks(Environment& env, const Config& config,
   return std::move(result.rank_masks);
 }
 
+void ValidateSparseExpertLayoutCases() {
+  struct Case {
+    const char* name;
+    std::size_t block_size;
+    std::size_t top_t;
+    std::size_t semantic_top_t;
+    std::size_t hidden_size;
+    std::size_t expected_rank_stride;
+    std::size_t expected_rank_blocks;
+    std::size_t expected_dimension_shards;
+    std::size_t expected_ciphertexts;
+  };
+  const std::vector<Case> cases = {
+      {"qwen", 16, 16, 16, 2048, 16, 1, 1, 1},
+      {"deepseek", 16, 32, 24, 2048, 16, 2, 1, 2},
+      {"granite", 32, 64, 64, 1024, 32, 2, 1, 2},
+      {"gpt-style", 64, 32, 32, 768, 32, 1, 1, 1},
+  };
+
+  for (const auto& test_case : cases) {
+    const auto plan = cheddar::moe::PlanSparseExpertLayout(
+        1U << 15, test_case.hidden_size, test_case.top_t,
+        test_case.block_size,
+        cheddar::moe::SparseExpertLayoutPolicy::kRankBlocked);
+    const auto legacy = cheddar::moe::PlanSparseExpertLayout(
+        1U << 15, test_case.hidden_size, test_case.top_t,
+        test_case.block_size,
+        cheddar::moe::SparseExpertLayoutPolicy::kLegacyDimensionMajor);
+    if (plan.rank_stride != test_case.expected_rank_stride ||
+        plan.num_rank_blocks != test_case.expected_rank_blocks ||
+        plan.num_dimension_shards != test_case.expected_dimension_shards ||
+        plan.ciphertexts_per_expert != test_case.expected_ciphertexts ||
+        plan.ciphertexts_per_expert > legacy.ciphertexts_per_expert) {
+      throw std::logic_error(std::string(test_case.name) +
+                             " sparse Expert layout derivation mismatch");
+    }
+
+    std::vector<std::vector<std::uint8_t>> used(
+        plan.ciphertexts_per_expert,
+        std::vector<std::uint8_t>(plan.num_slots, 0));
+    std::vector<std::vector<double>> packed(
+        plan.ciphertexts_per_expert,
+        std::vector<double>(plan.num_slots, 0.0));
+    for (std::size_t dimension = 0; dimension < plan.hidden_size;
+         ++dimension) {
+      for (std::size_t rank = 0; rank < plan.top_t; ++rank) {
+        const auto [ciphertext, slot] = plan.Locate(dimension, rank);
+        if (used[ciphertext][slot] != 0) {
+          throw std::logic_error(std::string(test_case.name) +
+                                 " sparse Expert slot collision");
+        }
+        used[ciphertext][slot] = 1;
+        packed[ciphertext][slot] =
+            static_cast<double>((dimension + 1) * 1000 + rank + 1);
+      }
+    }
+    for (std::size_t dimension = 0; dimension < plan.hidden_size;
+         ++dimension) {
+      for (std::size_t rank = 0; rank < plan.top_t; ++rank) {
+        const auto [ciphertext, slot] = plan.Locate(dimension, rank);
+        const double expected =
+            static_cast<double>((dimension + 1) * 1000 + rank + 1);
+        if (packed[ciphertext][slot] != expected) {
+          throw std::logic_error(std::string(test_case.name) +
+                                 " sparse Expert pack/unpack mismatch");
+        }
+      }
+    }
+
+    std::vector<std::vector<std::vector<double>>> semantic(
+        2, std::vector<std::vector<double>>(
+               plan.ciphertexts_per_expert,
+               std::vector<double>(plan.num_slots, 0.0)));
+    for (std::size_t dimension = 0; dimension < plan.hidden_size;
+         ++dimension) {
+      for (std::size_t rank = 0; rank < test_case.semantic_top_t; ++rank) {
+        const auto [ciphertext, slot] = plan.Locate(dimension, rank);
+        semantic[0][ciphertext][slot] = 1.0;
+      }
+    }
+    for (std::size_t rank = test_case.semantic_top_t; rank < plan.top_t;
+         ++rank) {
+      for (std::size_t dimension = 0; dimension < plan.hidden_size;
+           ++dimension) {
+        const auto [ciphertext, slot] = plan.Locate(dimension, rank);
+        if (semantic[0][ciphertext][slot] != 0.0) {
+          throw std::logic_error(std::string(test_case.name) +
+                                 " semantic padding rank is nonzero");
+        }
+      }
+    }
+    for (const auto& ciphertext : semantic[1]) {
+      if (std::any_of(ciphertext.begin(), ciphertext.end(),
+                      [](double value) { return value != 0.0; })) {
+        throw std::logic_error(std::string(test_case.name) +
+                               " padded expert is nonzero");
+      }
+    }
+    std::cout << "[SparseExpertLayoutCase] name=" << test_case.name
+              << " policy=rank-blocked rank_stride=" << plan.rank_stride
+              << " rank_blocks=" << plan.num_rank_blocks
+              << " dims_per_ct=" << plan.dims_per_ciphertext
+              << " dimension_shards=" << plan.num_dimension_shards
+              << " cts_per_expert=" << plan.ciphertexts_per_expert
+              << " result=PASS" << std::endl;
+  }
+
+  const auto synthetic = cheddar::moe::PlanSparseExpertLayout(
+      1024, 300, 24, 8,
+      cheddar::moe::SparseExpertLayoutPolicy::kRankBlocked);
+  if (synthetic.rank_stride != 8 || synthetic.num_rank_blocks != 3 ||
+      synthetic.dims_per_ciphertext != 128 ||
+      synthetic.num_dimension_shards != 3 ||
+      synthetic.ciphertexts_per_expert != 9 ||
+      synthetic.CiphertextIndex(2, 2) != 8) {
+    throw std::logic_error("synthetic multi-shard layout mismatch");
+  }
+
+  auto expect_throw = [](auto&& operation, const char* context) {
+    try {
+      operation();
+    } catch (const std::exception&) {
+      return;
+    }
+    throw std::logic_error(std::string(context) + " did not reject input");
+  };
+  expect_throw(
+      [] {
+        (void)cheddar::moe::PlanSparseExpertLayout(
+            1000, 128, 32, 16,
+            cheddar::moe::SparseExpertLayoutPolicy::kRankBlocked);
+      },
+      "invalid sparse Expert divisibility");
+  expect_throw([&] { (void)synthetic.CiphertextIndex(3, 0); },
+               "out-of-range rank block");
+  expect_throw([&] { (void)synthetic.CiphertextIndex(0, 3); },
+               "out-of-range dimension shard");
+  expect_throw([&] { (void)synthetic.Slot(128, 0); },
+               "out-of-range local dimension");
+  expect_throw([&] { (void)synthetic.Slot(0, 8); },
+               "out-of-range local rank");
+
+  const auto automatic = cheddar::moe::PlanSparseExpertLayout(
+      1U << 15, 2048, 32, 16,
+      cheddar::moe::SparseExpertLayoutPolicy::kAuto);
+  if (automatic.policy !=
+      cheddar::moe::SparseExpertLayoutPolicy::kLegacyDimensionMajor) {
+    throw std::logic_error("auto sparse Expert policy enabled before gate");
+  }
+  std::cout << "[SparseExpertLayoutCase] name=synthetic-multi-shard"
+            << " policy=rank-blocked rank_stride=" << synthetic.rank_stride
+            << " rank_blocks=" << synthetic.num_rank_blocks
+            << " dims_per_ct=" << synthetic.dims_per_ciphertext
+            << " dimension_shards=" << synthetic.num_dimension_shards
+            << " cts_per_expert=" << synthetic.ciphertexts_per_expert
+            << " result=PASS" << std::endl;
+}
+
 struct Options {
   std::string method = "all";
   bool integrated = false;
@@ -757,6 +929,9 @@ Options Parse(int argc, char** argv) {
       options.check_layout = true;
     else if (arg == "--profile-stages")
       options.profile_stages = true;
+    else if (arg == "--expert-layout")
+      options.config.expert_layout_policy =
+          cheddar::moe::ParseSparseExpertLayoutPolicy(next());
     else if (arg == "--parameters")
       options.parameters = next();
     else if (arg == "--debug-dir")
@@ -842,6 +1017,8 @@ int main(int argc, char** argv) {
   try {
     const Options options = Parse(argc, argv);
     cheddar::moe::ValidateDispatchLayouts(options.config);
+    cheddar::moe::ValidateCCMMDispatchOutputLayout(options.config);
+    ValidateSparseExpertLayoutCases();
     std::cout << "Cheddar dispatch: G_model="
               << options.config.sequence_length
               << " E_model=" << options.config.num_experts_model
@@ -856,7 +1033,24 @@ int main(int argc, char** argv) {
               << options.config.SequentialHiddenStride()
               << " block=" << options.config.block_size
               << " rank_blocks=" << options.config.num_r_blocks
-              << " mask_cts=" << options.config.num_mask_cts << std::endl;
+              << " mask_cts=" << options.config.num_mask_cts
+              << " expert_layout_requested="
+              << cheddar::moe::FormatSparseExpertLayoutPolicy(
+                     options.config.expert_layout.requested_policy)
+              << " expert_layout="
+              << cheddar::moe::FormatSparseExpertLayoutPolicy(
+                     options.config.expert_layout.policy)
+              << " expert_rank_stride="
+              << options.config.expert_layout.rank_stride
+              << " expert_rank_blocks="
+              << options.config.expert_layout.num_rank_blocks
+              << " expert_dims_per_ct="
+              << options.config.expert_layout.dims_per_ciphertext
+              << " expert_dimension_shards="
+              << options.config.expert_layout.num_dimension_shards
+              << " expert_cts_per_expert="
+              << options.config.expert_layout.ciphertexts_per_expert
+              << std::endl;
     if (options.check_layout) {
       std::cout << "dispatch plaintext layout check: PASS" << std::endl;
       return 0;

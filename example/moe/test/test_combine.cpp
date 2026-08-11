@@ -293,8 +293,10 @@ void PrintFlow(const std::string& method, const Config& config,
               << config.num_mask_cts * config.num_r_blocks
               << " row_extract=" << rows
               << " score_tile=" << rows
-              << " cipher_mul=" << rows * config.num_expert_cts
-              << " rank_reduce=" << rows * config.num_expert_cts
+              << " cipher_mul="
+              << rows * config.expert_layout.num_dimension_shards
+              << " rank_reduce="
+              << rows * config.expert_layout.num_dimension_shards
               << std::endl;
     std::cout << "[LevelPlan] rotacc scored=L" << input_level;
     if (input_level == 3) {
@@ -324,13 +326,30 @@ void PrintFlow(const std::string& method, const Config& config,
   } else if (method == "ccmm") {
     const std::size_t score_preparations =
         config.num_experts * config.num_r_blocks * config.num_c_blocks;
+    const std::size_t period = config.block_size * config.block_size;
+    const auto packing = cheddar::moe::PlanGroupedLanes(
+        config.expert_layout.dims_per_ciphertext / config.block_size,
+        config.num_slots / period, "CCMM flow count");
+    std::size_t dimension_group_units = 0;
+    for (std::size_t shard = 0;
+         shard < config.expert_layout.num_dimension_shards; ++shard) {
+      const std::size_t base =
+          shard * config.expert_layout.dims_per_ciphertext;
+      const std::size_t active_dimensions =
+          base >= config.hidden_size
+              ? 0
+              : std::min(config.expert_layout.dims_per_ciphertext,
+                         config.hidden_size - base);
+      dimension_group_units += cheddar::moe::CeilDiv(
+          cheddar::moe::CeilDiv(active_dimensions, config.block_size),
+          packing.lanes_per_group);
+    }
     const std::size_t expert_adapters = config.num_experts *
                                         config.num_r_blocks *
-                                        config.num_expert_cts;
-    const std::size_t products = score_preparations * config.num_expert_cts;
+                                        dimension_group_units;
+    const std::size_t products = score_preparations * dimension_group_units;
     const std::size_t output_adapters =
-        config.num_expert_cts * config.num_c_blocks *
-        (config.dims_per_expert_ct / config.output_dims_per_ct);
+        config.num_c_blocks * config.num_output_cts;
     std::cout << "[Flow] ccmm score_sigma_shared="
               << config.num_mask_cts * config.num_r_blocks
               << " score_extract_broadcast=" << score_preparations
@@ -671,22 +690,34 @@ std::vector<Ct> EncryptSparseExperts(
     const Environment& env, const Config& config,
     const std::vector<double>& sparse_values, int target_level) {
   std::vector<Ct> result;
-  result.reserve(config.num_experts * config.num_expert_cts);
+  result.reserve(config.num_experts *
+                 config.expert_layout.ciphertexts_per_expert);
   for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
-    for (std::size_t expert_ct = 0; expert_ct < config.num_expert_cts;
-         ++expert_ct) {
-      std::vector<Complex> message(config.num_slots, Complex{0.0, 0.0});
-      for (std::size_t local_dim = 0;
-           local_dim < config.dims_per_expert_ct; ++local_dim) {
-        const std::size_t dim =
-            expert_ct * config.dims_per_expert_ct + local_dim;
-        if (dim >= config.hidden_size) break;
-        for (std::size_t rank = 0; rank < config.top_t; ++rank) {
-          message[local_dim * config.top_t + rank] =
-              sparse_values[SparseValueIndex(config, expert, rank, dim)];
+    for (std::size_t rank_block = 0;
+         rank_block < config.expert_layout.num_rank_blocks; ++rank_block) {
+      for (std::size_t dimension_shard = 0;
+           dimension_shard < config.expert_layout.num_dimension_shards;
+           ++dimension_shard) {
+        std::vector<Complex> message(config.num_slots, Complex{0.0, 0.0});
+        for (std::size_t local_dim = 0;
+             local_dim < config.expert_layout.dims_per_ciphertext;
+             ++local_dim) {
+          const std::size_t dim =
+              dimension_shard * config.expert_layout.dims_per_ciphertext +
+              local_dim;
+          if (dim >= config.hidden_size) break;
+          const std::size_t active_ranks =
+              config.expert_layout.ActiveRanks(rank_block, config.top_t);
+          for (std::size_t local_rank = 0; local_rank < active_ranks;
+               ++local_rank) {
+            const std::size_t rank =
+                rank_block * config.expert_layout.rank_stride + local_rank;
+            message[config.expert_layout.Slot(local_dim, local_rank)] =
+                sparse_values[SparseValueIndex(config, expert, rank, dim)];
+          }
         }
+        result.push_back(EncryptDefault(env, message));
       }
-      result.push_back(EncryptDefault(env, message));
     }
   }
   LevelDown(env, result, target_level);
@@ -759,17 +790,23 @@ LogicalOutput DecodeOutput(const Environment& env, const Config& config,
   std::vector<std::vector<std::uint8_t>> used(
       output.size(), std::vector<std::uint8_t>(config.num_slots, 0));
   if (layout == OutputLayout::kRotAcc) {
-    if (output.size() != config.num_c_blocks * config.num_expert_cts) {
+    if (output.size() !=
+        config.num_c_blocks * config.expert_layout.num_dimension_shards) {
       throw std::runtime_error("RotAcc output ciphertext count mismatch");
     }
     for (std::size_t c_block = 0; c_block < config.num_c_blocks; ++c_block) {
-      for (std::size_t expert_ct = 0; expert_ct < config.num_expert_cts;
-           ++expert_ct) {
-        const std::size_t ct = c_block * config.num_expert_cts + expert_ct;
+      for (std::size_t dimension_shard = 0;
+           dimension_shard < config.expert_layout.num_dimension_shards;
+           ++dimension_shard) {
+        const std::size_t ct =
+            c_block * config.expert_layout.num_dimension_shards +
+            dimension_shard;
         for (std::size_t local_dim = 0;
-             local_dim < config.dims_per_expert_ct; ++local_dim) {
+             local_dim < config.expert_layout.dims_per_ciphertext;
+             ++local_dim) {
           const std::size_t dim =
-              expert_ct * config.dims_per_expert_ct + local_dim;
+              dimension_shard * config.expert_layout.dims_per_ciphertext +
+              local_dim;
           if (dim >= config.hidden_size) break;
           for (std::size_t local_token = 0;
                local_token < config.block_size; ++local_token) {
@@ -777,7 +814,7 @@ LogicalOutput DecodeOutput(const Environment& env, const Config& config,
                 c_block * config.block_size + local_token;
             if (token >= config.sequence_length) break;
             const std::size_t slot =
-                local_dim * config.top_t + local_token;
+                config.expert_layout.Slot(local_dim, local_token);
             result.values[token * config.hidden_size + dim] =
                 decoded[ct][slot].real();
             used[ct][slot] = 1;
@@ -1132,6 +1169,9 @@ Options Parse(int argc, char** argv) {
     else if (argument == "--retain-routing-key-residency")
       options.retain_routing_key_residency = true;
     else if (argument == "--profile-ccmm") options.profile_ccmm = true;
+    else if (argument == "--expert-layout")
+      options.config.expert_layout_policy =
+          cheddar::moe::ParseSparseExpertLayoutPolicy(next(index));
     else if (argument == "--exact-score-level")
       options.exact_score_level = std::stoi(next(index));
     else if (argument == "--warmup") options.warmup = std::stoull(next(index));
@@ -1229,8 +1269,33 @@ int main(int argc, char** argv) {
               << " block=" << config.block_size
               << " rank_blocks=" << config.num_r_blocks
               << " scored_mask_cts=" << config.num_mask_cts
-              << " stage1_cts=" << config.num_stage1_cts << std::endl;
+              << " stage1_cts=" << config.num_stage1_cts
+              << " expert_layout_requested="
+              << cheddar::moe::FormatSparseExpertLayoutPolicy(
+                     config.expert_layout.requested_policy)
+              << " expert_layout="
+              << cheddar::moe::FormatSparseExpertLayoutPolicy(
+                     config.expert_layout.policy)
+              << " expert_rank_stride=" << config.expert_layout.rank_stride
+              << " expert_rank_blocks="
+              << config.expert_layout.num_rank_blocks
+              << " expert_dims_per_ct="
+              << config.expert_layout.dims_per_ciphertext
+              << " expert_dimension_shards="
+              << config.expert_layout.num_dimension_shards
+              << " expert_cts_per_expert="
+              << config.expert_layout.ciphertexts_per_expert << std::endl;
     if (options.check_layout) {
+      if (options.method == "all" || options.method == "ccmm") {
+        const std::size_t diagonals =
+            cheddar::moe::CCMMCombineExpertAdapterDiagonalCount(config, 0, 0);
+        std::cout << "[CCMM ExpertAdapterLayout] policy="
+                  << cheddar::moe::FormatSparseExpertLayoutPolicy(
+                         config.expert_layout.policy)
+                  << " rank_block=0 dimension_group=0 diagonals="
+                  << diagonals << std::endl;
+        PrintFlow("ccmm", config, 4, 0);
+      }
       std::cout << "combine plaintext layout check: PASS" << std::endl;
       return 0;
     }

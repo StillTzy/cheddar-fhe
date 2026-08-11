@@ -71,9 +71,11 @@ StripedMatrix BuildExpertToTau(const CombineConfig& config,
   const std::size_t n = config.block_size;
   const std::size_t period = n * n;
   const std::size_t rank_base = rank_block * n;
-  const auto packing = PlanGroupedLanes(config.dims_per_expert_ct / n,
-                                        config.num_slots / period,
-                                        "CCMM combine expert input");
+  const bool rank_blocked =
+      config.expert_layout.policy == SparseExpertLayoutPolicy::kRankBlocked;
+  const auto packing = PlanGroupedLanes(
+      config.expert_layout.dims_per_ciphertext / n, config.num_slots / period,
+      "CCMM combine expert input");
   for (std::size_t lane_in_group = 0;
        lane_in_group < packing.GroupLaneCount(dimension_group);
        ++lane_in_group) {
@@ -85,8 +87,11 @@ StripedMatrix BuildExpertToTau(const CombineConfig& config,
         const std::size_t rank = (row + column) % n;
         if (rank_base + rank >= config.top_t) continue;
         const std::size_t source_dim = dimension_block * n + column;
+        const std::size_t source_rank =
+            rank_blocked ? rank : rank_base + rank;
         builder.Add(target_base + jiang::ColumnPackedSlot(row, column, n),
-                    source_dim * config.top_t + rank_base + rank);
+                    source_dim * config.expert_layout.rank_stride +
+                        source_rank);
       }
     }
   }
@@ -176,6 +181,16 @@ class RescaledAdapter {
 
 }  // namespace
 
+std::size_t CCMMCombineExpertAdapterDiagonalCount(
+    const CombineConfig& config, std::size_t rank_block,
+    std::size_t dimension_group) {
+  config.Validate();
+  if (rank_block >= config.num_r_blocks) {
+    throw std::out_of_range("CCMM Combine adapter rank block out of range");
+  }
+  return BuildExpertToTau(config, rank_block, dimension_group).size();
+}
+
 class CCMMCombine::Impl {
  public:
   using Adapter = RescaledAdapter<Word>;
@@ -208,19 +223,28 @@ class CCMMCombine::Impl {
     context->encoder_.Encode(score_period_mask, score_level, score_stage_scale,
                              score_mask);
     dimension_packing = PlanGroupedLanes(
-        config.dims_per_expert_ct / config.block_size,
+        config.expert_layout.dims_per_ciphertext / config.block_size,
         config.num_slots / period, "CCMM combine expert input");
     active_dimension_groups = ActiveDimensionGroups(0);
     expert_adapters.clear();
-    for (std::size_t rank_block = 0; rank_block < config.num_r_blocks;
-         ++rank_block) {
+    adapter_rank_variants =
+        config.expert_layout.policy == SparseExpertLayoutPolicy::kRankBlocked
+            ? 1
+            : config.num_r_blocks;
+    for (std::size_t rank_variant = 0;
+         rank_variant < adapter_rank_variants; ++rank_variant) {
       for (std::size_t dimension_group = 0;
            dimension_group < active_dimension_groups;
            ++dimension_group) {
+        StripedMatrix matrix =
+            BuildExpertToTau(config, rank_variant, dimension_group);
+        std::cout << "[CCMM ExpertAdapter] policy="
+                  << FormatSparseExpertLayoutPolicy(config.expert_layout.policy)
+                  << " rank_variant=" << rank_variant
+                  << " dimension_group=" << dimension_group
+                  << " diagonals=" << matrix.size() << std::endl;
         expert_adapters.push_back(std::make_unique<Adapter>(
-            context,
-            BuildExpertToTau(config, rank_block, dimension_group),
-            score_level));
+            context, std::move(matrix), score_level));
       }
     }
     core = std::make_unique<jiang::JiangColumnPackingEngine<Word>>(
@@ -316,12 +340,12 @@ class CCMMCombine::Impl {
     return result;
   }
 
-  std::size_t ActiveDimensionGroups(std::size_t expert_ct) const {
+  std::size_t ActiveDimensionGroups(std::size_t dimension_shard) const {
     const std::size_t dimension_base =
-        expert_ct * config.dims_per_expert_ct;
+        dimension_shard * config.expert_layout.dims_per_ciphertext;
     if (dimension_base >= config.hidden_size) return 0;
     const std::size_t active_dimensions =
-        std::min(config.dims_per_expert_ct,
+        std::min(config.expert_layout.dims_per_ciphertext,
                  config.hidden_size - dimension_base);
     const std::size_t active_blocks =
         CeilDiv(active_dimensions, config.block_size);
@@ -332,7 +356,8 @@ class CCMMCombine::Impl {
                            const std::vector<Ct>& expert_output_cts) const {
     if (!prepared) throw std::logic_error("CCMMCombine is not prepared");
     ValidateScores(*context, config, scored_masks, score_level);
-    if (expert_output_cts.size() != config.num_experts * config.num_expert_cts) {
+    if (expert_output_cts.size() !=
+        config.num_experts * config.expert_layout.ciphertexts_per_expert) {
       throw std::invalid_argument("CCMMCombine expert ciphertext count mismatch");
     }
     const double score_scale = scored_masks.front().GetScale();
@@ -351,7 +376,7 @@ class CCMMCombine::Impl {
     }
 
     const std::size_t partial_count =
-        config.num_expert_cts * config.num_c_blocks *
+        config.expert_layout.num_dimension_shards * config.num_c_blocks *
         active_dimension_groups;
     std::vector<Ct> partials(partial_count);
     std::vector<std::uint8_t> partial_initialized(partial_count, 0);
@@ -364,6 +389,12 @@ class CCMMCombine::Impl {
     double expert_seconds = 0.0;
     double jiang_seconds = 0.0;
     double output_seconds = 0.0;
+    std::size_t score_sigma_calls = 0;
+    std::size_t score_lhs_calls = 0;
+    std::size_t expert_adapter_calls = 0;
+    std::size_t expert_rhs_calls = 0;
+    std::size_t jiang_evaluate_calls = 0;
+    std::size_t output_adapter_calls = 0;
     auto measure = [&](double& seconds, auto&& operation) {
       if (!profile_stages) {
         operation();
@@ -386,6 +417,7 @@ class CCMMCombine::Impl {
         score_sigma_transform->Evaluate(context, sigma_scores[index],
                                         scored_masks[index],
                                         interface.GetEvkMap());
+        ++score_sigma_calls;
       }
     });
 
@@ -442,25 +474,41 @@ class CCMMCombine::Impl {
             }
             score_operands[c_block] = core->ComputeLhsOperands(
                 context, packed_score, interface.GetEvkMap());
+            ++score_lhs_calls;
           }
         });
 
-        for (std::size_t expert_ct = 0;
-             expert_ct < config.num_expert_cts; ++expert_ct) {
+        for (std::size_t dimension_shard = 0;
+             dimension_shard < config.expert_layout.num_dimension_shards;
+             ++dimension_shard) {
           for (std::size_t dimension_group = 0;
-               dimension_group < ActiveDimensionGroups(expert_ct);
+               dimension_group < ActiveDimensionGroups(dimension_shard);
                ++dimension_group) {
             OperandSet expert_operands;
             measure(expert_seconds, [&] {
               Ct packed_expert;
               const std::size_t adapter_index =
-                  rank_block * active_dimension_groups +
+                  (config.expert_layout.policy ==
+                           SparseExpertLayoutPolicy::kRankBlocked
+                       ? 0
+                       : rank_block) *
+                      active_dimension_groups +
                   dimension_group;
+              const std::size_t layout_rank_block =
+                  config.expert_layout.policy ==
+                          SparseExpertLayoutPolicy::kRankBlocked
+                      ? rank_block
+                      : 0;
+              const std::size_t expert_ct =
+                  config.expert_layout.CiphertextIndex(layout_rank_block,
+                                                       dimension_shard);
               expert_adapters[adapter_index]->Evaluate(
                   context, packed_expert,
-                  expert_output_cts[expert * config.num_expert_cts +
-                                    expert_ct],
+                  expert_output_cts
+                      [expert * config.expert_layout.ciphertexts_per_expert +
+                       expert_ct],
                   interface.GetEvkMap());
+              ++expert_adapter_calls;
               // Routing and fresh expert encryption can differ by CKKS
               // scale-rounding noise. Jiang products require identical
               // metadata.
@@ -472,6 +520,7 @@ class CCMMCombine::Impl {
               }
               expert_operands = core->ComputeRhsOperands(
                   context, packed_expert, interface.GetEvkMap());
+              ++expert_rhs_calls;
             });
             measure(jiang_seconds, [&] {
               for (std::size_t c_block = 0;
@@ -480,8 +529,9 @@ class CCMMCombine::Impl {
                 core->EvaluatePrepared(
                     context, partial, score_operands[c_block],
                     expert_operands, interface.GetEvkMap());
+                ++jiang_evaluate_calls;
                 const std::size_t index =
-                    (expert_ct * active_dimension_groups +
+                    (dimension_shard * active_dimension_groups +
                      dimension_group) *
                         config.num_c_blocks +
                     c_block;
@@ -499,13 +549,15 @@ class CCMMCombine::Impl {
     const std::size_t period = config.block_size * config.block_size;
     const std::size_t output_dim_blocks = config.output_dims_per_ct /
                                           config.block_size;
-    const std::size_t output_cts_per_expert_ct =
-        config.dims_per_expert_ct / config.output_dims_per_ct;
+    const std::size_t output_cts_per_dimension_shard =
+        config.expert_layout.dims_per_ciphertext /
+        config.output_dims_per_ct;
     measure(output_seconds, [&] {
-      for (std::size_t expert_ct = 0; expert_ct < config.num_expert_cts;
-           ++expert_ct) {
+      for (std::size_t dimension_shard = 0;
+           dimension_shard < config.expert_layout.num_dimension_shards;
+           ++dimension_shard) {
         for (std::size_t dimension_group = 0;
-             dimension_group < ActiveDimensionGroups(expert_ct);
+             dimension_group < ActiveDimensionGroups(dimension_shard);
              ++dimension_group) {
           const std::size_t group_lane_count =
               dimension_packing.GroupLaneCount(dimension_group);
@@ -517,7 +569,7 @@ class CCMMCombine::Impl {
           for (std::size_t c_block = 0; c_block < config.num_c_blocks;
                ++c_block) {
             const std::size_t partial_index =
-                (expert_ct * active_dimension_groups +
+                (dimension_shard * active_dimension_groups +
                  dimension_group) *
                     config.num_c_blocks +
                 c_block;
@@ -529,7 +581,7 @@ class CCMMCombine::Impl {
             for (std::size_t local = 0; local < output_cts_in_group;
                  ++local) {
               const std::size_t output_index =
-                  expert_ct * output_cts_per_expert_ct +
+                  dimension_shard * output_cts_per_dimension_shard +
                   group_output_base + local;
               if (output_index >= config.num_output_cts) continue;
               Ct canonical = RotateOrCopy(
@@ -543,6 +595,7 @@ class CCMMCombine::Impl {
                 low_level_output_adapter->Evaluate(
                     context, output_part, canonical, interface.GetEvkMap());
               }
+              ++output_adapter_calls;
               if (c_block != 0) {
                 output_part = RotateOrCopy(
                     output_part,
@@ -564,9 +617,16 @@ class CCMMCombine::Impl {
                 << "[Profile] combine_ccmm synchronized_diagnostic=true"
                 << " rolling_score_s=" << rolling_seconds
                 << " score_prepare_lhs_s=" << score_seconds
+                << " score_sigma_calls=" << score_sigma_calls
+                << " lhs_operand_calls=" << score_lhs_calls
                 << " expert_adapter_rhs_s=" << expert_seconds
+                << " expert_adapter_calls=" << expert_adapter_calls
+                << " rhs_operand_calls=" << expert_rhs_calls
                 << " jiang_evaluate_accum_s=" << jiang_seconds
-                << " output_adapter_s=" << output_seconds << std::endl;
+                << " jiang_evaluate_calls=" << jiang_evaluate_calls
+                << " output_adapter_s=" << output_seconds
+                << " output_adapter_calls=" << output_adapter_calls
+                << std::endl;
     }
     if (debug_handler && !output.empty()) {
       debug_handler("CombineCCMM:output_ct0", output.front());
@@ -585,6 +645,7 @@ class CCMMCombine::Impl {
   std::unique_ptr<jiang::JiangColumnPackingEngine<Word>> core;
   GroupedLanePlan dimension_packing;
   std::size_t active_dimension_groups = 0;
+  std::size_t adapter_rank_variants = 0;
   std::unique_ptr<Adapter> output_adapter;
   std::unique_ptr<UnscaledLinearTransform<Word>> low_level_output_adapter;
   int score_level = -1;

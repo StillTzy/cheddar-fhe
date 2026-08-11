@@ -109,8 +109,8 @@ void CombineConfig::Init() {
   }
   mask_blocks_per_ct = num_slots / cube_slots;
   num_mask_cts = CeilDiv(num_c_blocks, mask_blocks_per_ct);
-  dims_per_expert_ct = num_slots / top_t;
-  num_expert_cts = CeilDiv(hidden_size, dims_per_expert_ct);
+  expert_layout = PlanSparseExpertLayout(
+      num_slots, hidden_size, top_t, block_size, expert_layout_policy);
   output_dims_per_ct = num_slots / sequence_length;
   num_output_cts = CeilDiv(hidden_size, output_dims_per_ct);
   num_stage1_blocks = CeilDiv(num_experts, Stage1BlockSize());
@@ -130,9 +130,9 @@ void CombineConfig::Validate() const {
   if (top_t == 0 || block_size == 0 || mask_blocks_per_ct == 0 ||
       stage1_blocks_per_ct == 0 || num_slots % sequence_length != 0 ||
       num_slots % top_t != 0 ||
-      dims_per_expert_ct % block_size != 0 ||
+      expert_layout.dims_per_ciphertext % block_size != 0 ||
       output_dims_per_ct % block_size != 0 ||
-      dims_per_expert_ct % output_dims_per_ct != 0) {
+      expert_layout.dims_per_ciphertext % output_dims_per_ct != 0) {
     throw std::invalid_argument("CombineConfig has incompatible slot layout");
   }
   if (Stage1BlockSlots() > num_slots ||
@@ -203,6 +203,12 @@ class RotAccCombine::Impl {
         config(std::move(config)),
         debug_handler(std::move(debug_handler)) {
     this->config.Validate();
+    if (this->config.expert_layout.policy !=
+        SparseExpertLayoutPolicy::kLegacyDimensionMajor) {
+      throw std::invalid_argument(
+          "RotAcc Combine currently supports only the legacy sparse Expert "
+          "layout");
+    }
   }
 
   void Prepare(const std::vector<Ct>& scored_masks) {
@@ -232,8 +238,9 @@ class RotAccCombine::Impl {
                              first_mask_scale, first);
 
     std::vector<Complex> pos0(config.num_slots, Complex{0.0, 0.0});
-    for (std::size_t dim = 0; dim < config.dims_per_expert_ct; ++dim) {
-      pos0[dim * config.top_t] = 1.0;
+    for (std::size_t dim = 0;
+         dim < config.expert_layout.dims_per_ciphertext; ++dim) {
+      pos0[config.expert_layout.Slot(dim, 0)] = 1.0;
     }
     context->encoder_.Encode(pos0_mask, ProductLevel(),
                              context->param_.GetRescalePrimeProd(ProductLevel()),
@@ -263,10 +270,12 @@ class RotAccCombine::Impl {
               -static_cast<long long>(r_block * config.block_size)),
           ExpertLevel());
     }
-    for (std::size_t step = 1; step < config.dims_per_expert_ct; step *= 2) {
+    for (std::size_t step = 1;
+         step < config.expert_layout.dims_per_ciphertext; step *= 2) {
       request.AddRequest(NormalizeRotation(
                              config.num_slots,
-                             -static_cast<long long>(config.top_t * step)),
+                             -static_cast<long long>(
+                                 config.expert_layout.rank_stride * step)),
                          ExpertLevel());
     }
     for (std::size_t step = 1; step < config.top_t; step *= 2) {
@@ -291,7 +300,8 @@ class RotAccCombine::Impl {
                            const std::vector<Ct>& expert_output_cts) const {
     if (!prepared) throw std::logic_error("RotAccCombine is not prepared");
     ValidateScoreMetadata(*context, config, scored_masks, score_level);
-    if (expert_output_cts.size() != config.num_experts * config.num_expert_cts) {
+    if (expert_output_cts.size() !=
+        config.num_experts * config.expert_layout.ciphertexts_per_expert) {
       throw std::invalid_argument("RotAccCombine expert ciphertext count mismatch");
     }
     for (const auto& expert : expert_output_cts) {
@@ -321,7 +331,8 @@ class RotAccCombine::Impl {
       }
     }
 
-    std::vector<Ct> output(config.num_c_blocks * config.num_expert_cts);
+    std::vector<Ct> output(
+        config.num_c_blocks * config.expert_layout.num_dimension_shards);
     std::vector<std::uint8_t> initialized(output.size(), 0);
     const std::size_t period = config.block_size * config.block_size;
     utils::CkksOps ops(context, interface);
@@ -353,13 +364,15 @@ class RotAccCombine::Impl {
             }
             ops.Accumulate(full_score, score_initialized, std::move(clean));
           }
-          for (std::size_t step = 1; step < config.dims_per_expert_ct;
+          for (std::size_t step = 1;
+               step < config.expert_layout.dims_per_ciphertext;
                step *= 2) {
             Ct rotated = RotateOrCopy(
                 full_score,
                 NormalizeRotation(
                     config.num_slots,
-                    -static_cast<long long>(config.top_t * step)));
+                    -static_cast<long long>(
+                        config.expert_layout.rank_stride * step)));
             Ct sum;
             context->Add(sum, full_score, rotated);
             full_score = std::move(sum);
@@ -368,12 +381,17 @@ class RotAccCombine::Impl {
             debug_handler("CombineRotAcc:tiled_score_b0_t0_e0", full_score);
           }
 
-          for (std::size_t expert_ct = 0;
-               expert_ct < config.num_expert_cts; ++expert_ct) {
+          for (std::size_t dimension_shard = 0;
+               dimension_shard < config.expert_layout.num_dimension_shards;
+               ++dimension_shard) {
+            const std::size_t expert_ct =
+                config.expert_layout.CiphertextIndex(0, dimension_shard);
             Ct product;
             context->HMult(
                 product, full_score,
-                expert_output_cts[expert * config.num_expert_cts + expert_ct],
+                expert_output_cts
+                    [expert * config.expert_layout.ciphertexts_per_expert +
+                     expert_ct],
                 interface.GetMultiplicationKey(), true);
             for (std::size_t step = 1; step < config.top_t; step *= 2) {
               Ct rotated = RotateOrCopy(product, static_cast<int>(step));
@@ -392,7 +410,8 @@ class RotAccCombine::Impl {
                                     -static_cast<long long>(token)));
             }
             const std::size_t output_index =
-                c_block * config.num_expert_cts + expert_ct;
+                c_block * config.expert_layout.num_dimension_shards +
+                dimension_shard;
             ops.Accumulate(output[output_index], initialized[output_index],
                            std::move(placed));
           }
