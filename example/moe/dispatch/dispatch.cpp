@@ -91,9 +91,8 @@ void DispatchConfig::Init() {
   }
   mask_blocks_per_ct = num_slots / cube_slots;
   num_mask_cts = CeilDiv(num_c_blocks, mask_blocks_per_ct);
-  dims_per_expert_ct = num_slots / top_t;
-  num_expert_cts = CeilDiv(hidden_size, dims_per_expert_ct);
-  token_cts_per_expert_ct = dims_per_expert_ct / dims_per_ct;
+  expert_layout = PlanSparseExpertLayout(
+      num_slots, hidden_size, top_t, block_size, expert_layout_policy);
   Validate();
 }
 
@@ -107,10 +106,15 @@ void DispatchConfig::Validate() const {
   if (top_t == 0 || top_t > sequence_length || block_size == 0 ||
       mask_blocks_per_ct == 0 || dims_per_ct == 0 ||
       num_slots % sequence_length != 0 || num_slots % top_t != 0 ||
-      dims_per_ct % block_size != 0 || dims_per_expert_ct % dims_per_ct != 0) {
+      dims_per_ct % block_size != 0 ||
+      expert_layout.dims_per_ciphertext % dims_per_ct != 0) {
     throw std::invalid_argument(
         "DispatchConfig has incompatible slot divisibility");
   }
+}
+
+std::size_t DispatchConfig::TokenCiphertextsPerDimensionShard() const {
+  return expert_layout.dims_per_ciphertext / dims_per_ct;
 }
 
 std::size_t DispatchConfig::CubeSlots() const {
@@ -292,6 +296,12 @@ class RotAccDispatch::Impl {
         config(std::move(config)),
         debug_handler(std::move(debug_handler)) {
     this->config.Validate();
+    if (this->config.expert_layout.policy !=
+        SparseExpertLayoutPolicy::kLegacyDimensionMajor) {
+      throw std::invalid_argument(
+          "RotAcc Dispatch currently supports only the legacy sparse Expert "
+          "layout");
+    }
   }
 
   void Prepare(const std::vector<Ct>& rank_masks) {
@@ -351,10 +361,12 @@ class RotAccDispatch::Impl {
           NormalizeRotation(config.num_slots, -static_cast<long long>(rank)),
           mask_level - 3);
     }
-    for (std::size_t lane = 1; lane < config.token_cts_per_expert_ct; ++lane) {
+    for (std::size_t lane = 1;
+         lane < config.TokenCiphertextsPerDimensionShard(); ++lane) {
       request.AddRequest(
           NormalizeRotation(config.num_slots,
-                            -static_cast<long long>(lane * config.top_t)),
+                            -static_cast<long long>(
+                                lane * config.expert_layout.rank_stride)),
           mask_level - 3);
     }
     interface.PrepareRotationKey(request);
@@ -491,13 +503,16 @@ class RotAccDispatch::Impl {
     if (dispatch_cts.size() != config.num_experts * config.num_token_cts) {
       throw std::invalid_argument("RotAcc compact input count mismatch");
     }
-    std::vector<Ct> compact(config.num_experts * config.num_expert_cts);
+    std::vector<Ct> compact(config.num_experts *
+                            config.expert_layout.ciphertexts_per_expert);
     std::vector<std::uint8_t> initialized(compact.size(), 0);
     for (std::size_t expert = 0; expert < config.num_experts; ++expert) {
       for (std::size_t token_ct = 0; token_ct < config.num_token_cts;
            ++token_ct) {
-        const std::size_t lane = token_ct % config.token_cts_per_expert_ct;
-        const std::size_t expert_ct = token_ct / config.token_cts_per_expert_ct;
+        const std::size_t lane =
+            token_ct % config.TokenCiphertextsPerDimensionShard();
+        const std::size_t dimension_shard =
+            token_ct / config.TokenCiphertextsPerDimensionShard();
         Ct contribution;
         const auto& input =
             dispatch_cts[expert * config.num_token_cts + token_ct];
@@ -505,11 +520,15 @@ class RotAccDispatch::Impl {
           context->Copy(contribution, input);
         } else {
           const int rotation = NormalizeRotation(
-              config.num_slots, -static_cast<long long>(lane * config.top_t));
+              config.num_slots,
+              -static_cast<long long>(lane * config.expert_layout.rank_stride));
           context->HRot(contribution, input, interface.GetRotationKey(rotation),
                         rotation);
         }
-        const std::size_t output = expert * config.num_expert_cts + expert_ct;
+        const std::size_t expert_ct =
+            config.expert_layout.CiphertextIndex(0, dimension_shard);
+        const std::size_t output =
+            expert * config.expert_layout.ciphertexts_per_expert + expert_ct;
         utils::CkksOps(context, interface)
             .Accumulate(compact[output], initialized[output],
                         std::move(contribution));

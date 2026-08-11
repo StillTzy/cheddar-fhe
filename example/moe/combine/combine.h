@@ -9,6 +9,7 @@
 
 #include "UserInterface.h"
 #include "extension/BootContext.h"
+#include "common/layout.h"
 #include "common/word.h"
 
 namespace cheddar::moe {
@@ -21,6 +22,8 @@ struct CombineConfig {
   std::size_t capacity_factor_numerator = 2;
   std::size_t capacity_factor_denominator = 1;
   std::size_t num_slots = 1U << 15;
+  SparseExpertLayoutPolicy expert_layout_policy =
+      SparseExpertLayoutPolicy::kAuto;
   std::size_t stage1_rows = 0;
   std::size_t top_t_override = 0;
 
@@ -35,8 +38,7 @@ struct CombineConfig {
   std::size_t num_r_blocks = 0;
   std::size_t mask_blocks_per_ct = 0;
   std::size_t num_mask_cts = 0;
-  std::size_t dims_per_expert_ct = 0;
-  std::size_t num_expert_cts = 0;
+  SparseExpertLayoutPlan expert_layout;
   std::size_t output_dims_per_ct = 0;
   std::size_t num_output_cts = 0;
   std::size_t stage1_blocks_per_ct = 0;

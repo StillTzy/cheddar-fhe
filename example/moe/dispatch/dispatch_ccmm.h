@@ -7,6 +7,8 @@
 
 namespace cheddar::moe {
 
+void ValidateCCMMDispatchOutputLayout(const DispatchConfig& config);
+
 class CCMMDispatch {
  public:
   using Word = RoutingWord;

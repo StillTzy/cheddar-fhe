@@ -199,6 +199,128 @@ GroupedLanePlan PlanGroupedLanes(std::size_t logical_lanes,
   return result;
 }
 
+SparseExpertLayoutPolicy ParseSparseExpertLayoutPolicy(
+    const std::string& value) {
+  if (value == "legacy") {
+    return SparseExpertLayoutPolicy::kLegacyDimensionMajor;
+  }
+  if (value == "rank-blocked") {
+    return SparseExpertLayoutPolicy::kRankBlocked;
+  }
+  if (value == "auto") return SparseExpertLayoutPolicy::kAuto;
+  throw std::invalid_argument("unknown sparse Expert layout policy: " + value);
+}
+
+std::string FormatSparseExpertLayoutPolicy(
+    SparseExpertLayoutPolicy policy) {
+  switch (policy) {
+    case SparseExpertLayoutPolicy::kLegacyDimensionMajor:
+      return "legacy";
+    case SparseExpertLayoutPolicy::kRankBlocked:
+      return "rank-blocked";
+    case SparseExpertLayoutPolicy::kAuto:
+      return "auto";
+  }
+  throw std::invalid_argument("invalid sparse Expert layout policy");
+}
+
+std::size_t SparseExpertLayoutPlan::CiphertextIndex(
+    std::size_t rank_block, std::size_t dimension_shard) const {
+  if (rank_block >= num_rank_blocks ||
+      dimension_shard >= num_dimension_shards) {
+    throw std::out_of_range("sparse Expert ciphertext index out of range");
+  }
+  return rank_block * num_dimension_shards + dimension_shard;
+}
+
+std::size_t SparseExpertLayoutPlan::Slot(std::size_t local_dimension,
+                                         std::size_t local_rank) const {
+  if (local_dimension >= dims_per_ciphertext || local_rank >= rank_stride) {
+    throw std::out_of_range("sparse Expert slot coordinate out of range");
+  }
+  return local_dimension * rank_stride + local_rank;
+}
+
+std::size_t SparseExpertLayoutPlan::ActiveRanks(
+    std::size_t rank_block, std::size_t semantic_top_t) const {
+  if (rank_block >= num_rank_blocks) {
+    throw std::out_of_range("sparse Expert rank block out of range");
+  }
+  if (semantic_top_t > top_t) {
+    throw std::invalid_argument(
+        "semantic TopT exceeds sparse Expert physical TopT");
+  }
+  const std::size_t rank_base = rank_block * rank_stride;
+  if (rank_base >= semantic_top_t) return 0;
+  return std::min(rank_stride, semantic_top_t - rank_base);
+}
+
+std::pair<std::size_t, std::size_t> SparseExpertLayoutPlan::Locate(
+    std::size_t dimension, std::size_t rank) const {
+  if (dimension >= hidden_size || rank >= top_t) {
+    throw std::out_of_range("sparse Expert logical coordinate out of range");
+  }
+  const std::size_t rank_block = rank / rank_stride;
+  const std::size_t local_rank = rank % rank_stride;
+  const std::size_t dimension_shard = dimension / dims_per_ciphertext;
+  const std::size_t local_dimension = dimension % dims_per_ciphertext;
+  return {CiphertextIndex(rank_block, dimension_shard),
+          Slot(local_dimension, local_rank)};
+}
+
+SparseExpertLayoutPlan PlanSparseExpertLayout(
+    std::size_t num_slots, std::size_t hidden_size, std::size_t top_t,
+    std::size_t block_size, SparseExpertLayoutPolicy requested_policy) {
+  if (num_slots == 0 || hidden_size == 0 || top_t == 0 || block_size == 0) {
+    throw std::invalid_argument(
+        "sparse Expert layout dimensions must be positive");
+  }
+
+  // Auto remains pinned to legacy until encrypted Dispatch, Expert, Combine,
+  // and pipeline correctness have all passed for the rank-blocked policy.
+  const SparseExpertLayoutPolicy effective_policy =
+      requested_policy == SparseExpertLayoutPolicy::kAuto
+          ? SparseExpertLayoutPolicy::kLegacyDimensionMajor
+          : requested_policy;
+  const std::size_t rank_stride =
+      effective_policy == SparseExpertLayoutPolicy::kRankBlocked
+          ? std::min(top_t, block_size)
+          : top_t;
+  if (num_slots % rank_stride != 0) {
+    throw std::invalid_argument(
+        "sparse Expert rank stride must divide num_slots");
+  }
+
+  SparseExpertLayoutPlan result;
+  result.requested_policy = requested_policy;
+  result.policy = effective_policy;
+  result.num_slots = num_slots;
+  result.hidden_size = hidden_size;
+  result.top_t = top_t;
+  result.block_size = block_size;
+  result.rank_stride = rank_stride;
+  result.num_rank_blocks = CeilDiv(top_t, rank_stride);
+  result.dims_per_ciphertext = num_slots / rank_stride;
+  result.num_dimension_shards =
+      CeilDiv(hidden_size, result.dims_per_ciphertext);
+  result.ciphertexts_per_expert = CheckedMultiply(
+      result.num_rank_blocks, result.num_dimension_shards,
+      "sparse Expert ciphertext count");
+  return result;
+}
+
+bool SameSparseExpertLayout(const SparseExpertLayoutPlan& left,
+                            const SparseExpertLayoutPlan& right) {
+  return left.policy == right.policy && left.num_slots == right.num_slots &&
+         left.hidden_size == right.hidden_size && left.top_t == right.top_t &&
+         left.block_size == right.block_size &&
+         left.rank_stride == right.rank_stride &&
+         left.num_rank_blocks == right.num_rank_blocks &&
+         left.dims_per_ciphertext == right.dims_per_ciphertext &&
+         left.num_dimension_shards == right.num_dimension_shards &&
+         left.ciphertexts_per_expert == right.ciphertexts_per_expert;
+}
+
 MoeLayoutPlan PlanMoeLayout(const SemanticMoeShape& shape,
                             MoePaddingPolicy policy) {
   if (shape.sequence_length == 0 || shape.num_experts == 0 ||

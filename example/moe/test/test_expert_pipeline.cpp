@@ -195,29 +195,40 @@ std::vector<double> PlainReference(const DispatchConfig& dispatch,
                                0.0);
   for (std::size_t expert_index = 0;
        expert_index < dispatch.num_experts; ++expert_index) {
-    std::vector<std::vector<double>> local(
-        expert.input_dim, std::vector<double>(expert.batch_size, 0.0));
-    for (std::size_t rank = 0; rank < dispatch.top_t; ++rank) {
-      const int token = assignment[expert_index][rank];
-      if (token < 0) continue;
-      for (std::size_t dimension = 0; dimension < expert.input_dim;
-           ++dimension) {
-        local[dimension][rank] =
-            embeddings[static_cast<std::size_t>(token)][dimension];
+    for (std::size_t rank_block = 0;
+         rank_block < dispatch.expert_layout.num_rank_blocks; ++rank_block) {
+      std::vector<std::vector<double>> local(
+          expert.input_dim, std::vector<double>(expert.batch_size, 0.0));
+      const std::size_t active_ranks =
+          dispatch.expert_layout.ActiveRanks(rank_block, dispatch.top_t);
+      for (std::size_t local_rank = 0; local_rank < active_ranks;
+           ++local_rank) {
+        const std::size_t rank =
+            rank_block * dispatch.expert_layout.rank_stride + local_rank;
+        const int token = assignment[expert_index][rank];
+        if (token < 0) continue;
+        for (std::size_t dimension = 0; dimension < expert.input_dim;
+             ++dimension) {
+          local[dimension][local_rank] =
+              embeddings[static_cast<std::size_t>(token)][dimension];
+        }
       }
-    }
-    auto hidden = cheddar::moe::ApplyLinearPlain(
-        expert, local, data.w1, expert.hidden_dim);
-    hidden = ApplyGelu(std::move(hidden));
-    const auto output = cheddar::moe::ApplyLinearPlain(
-        expert, hidden, data.w2, expert.output_dim);
-    for (std::size_t rank = 0; rank < dispatch.top_t; ++rank) {
-      const int token = assignment[expert_index][rank];
-      if (token < 0) continue;
-      for (std::size_t dimension = 0; dimension < expert.output_dim;
-           ++dimension) {
-        expected[static_cast<std::size_t>(token) * expert.output_dim +
-                 dimension] += output[dimension][rank];
+      auto hidden = cheddar::moe::ApplyLinearPlain(
+          expert, local, data.w1, expert.hidden_dim);
+      hidden = ApplyGelu(std::move(hidden));
+      const auto output = cheddar::moe::ApplyLinearPlain(
+          expert, hidden, data.w2, expert.output_dim);
+      for (std::size_t local_rank = 0; local_rank < active_ranks;
+           ++local_rank) {
+        const std::size_t rank =
+            rank_block * dispatch.expert_layout.rank_stride + local_rank;
+        const int token = assignment[expert_index][rank];
+        if (token < 0) continue;
+        for (std::size_t dimension = 0; dimension < expert.output_dim;
+             ++dimension) {
+          expected[static_cast<std::size_t>(token) * expert.output_dim +
+                   dimension] += output[dimension][local_rank];
+        }
       }
     }
   }
@@ -247,7 +258,8 @@ ErrorStats VerifyFinal(const Environment& environment,
                        const CombineConfig& combine,
                        const std::vector<Ct>& output,
                        const std::vector<double>& expected) {
-  if (output.size() != combine.num_c_blocks * combine.num_expert_cts) {
+  if (output.size() !=
+      combine.num_c_blocks * combine.expert_layout.num_dimension_shards) {
     throw std::invalid_argument("Pipeline final ciphertext count mismatch");
   }
   ErrorStats stats;
@@ -255,21 +267,26 @@ ErrorStats VerifyFinal(const Environment& environment,
   std::size_t checked = 0;
   std::vector<double> relative;
   for (std::size_t c_block = 0; c_block < combine.num_c_blocks; ++c_block) {
-    for (std::size_t expert_ct = 0; expert_ct < combine.num_expert_cts;
-         ++expert_ct) {
+    for (std::size_t dimension_shard = 0;
+         dimension_shard < combine.expert_layout.num_dimension_shards;
+         ++dimension_shard) {
       const std::size_t ct_index =
-          c_block * combine.num_expert_cts + expert_ct;
+          c_block * combine.expert_layout.num_dimension_shards +
+          dimension_shard;
       const auto decoded = Decrypt(environment, output[ct_index]);
       for (std::size_t local_dimension = 0;
-           local_dimension < combine.dims_per_expert_ct; ++local_dimension) {
+           local_dimension < combine.expert_layout.dims_per_ciphertext;
+           ++local_dimension) {
         const std::size_t dimension =
-            expert_ct * combine.dims_per_expert_ct + local_dimension;
+            dimension_shard * combine.expert_layout.dims_per_ciphertext +
+            local_dimension;
         for (std::size_t local_token = 0;
              local_token < combine.block_size; ++local_token) {
           const std::size_t token =
               c_block * combine.block_size + local_token;
           const double actual =
-              decoded[local_dimension * combine.top_t + local_token].real();
+              decoded[combine.expert_layout.Slot(local_dimension, local_token)]
+                  .real();
           if (!std::isfinite(actual)) {
             ++stats.nonfinite;
             continue;
@@ -368,22 +385,33 @@ Evaluation EvaluatePipeline(const Environment& environment,
 
   std::vector<Ct> expert_outputs;
   expert_outputs.reserve(dispatch_config.num_experts *
-                         expert_config.OutputCiphertexts());
+                         dispatch_config.expert_layout.ciphertexts_per_expert);
   start = Clock::now();
   for (std::size_t expert_index = 0;
        expert_index < dispatch_config.num_experts; ++expert_index) {
-    std::vector<Ct> expert_inputs;
-    expert_inputs.reserve(expert_config.InputCiphertexts());
-    for (std::size_t ct = 0; ct < expert_config.InputCiphertexts(); ++ct) {
-      expert_inputs.push_back(std::move(
-          compact[expert_index * expert_config.InputCiphertexts() + ct]));
-    }
-    auto result = expert.Evaluate(expert_inputs);
-    evaluation.sample.expert_core_ms += result.timing.core_ms;
-    evaluation.sample.expert_prepare_ms += result.timing.w1.prepare_ms +
-                                           result.timing.w2.prepare_ms;
-    for (auto& output : result.output) {
-      expert_outputs.push_back(std::move(output));
+    for (std::size_t rank_block = 0;
+         rank_block < dispatch_config.expert_layout.num_rank_blocks;
+         ++rank_block) {
+      std::vector<Ct> expert_inputs;
+      expert_inputs.reserve(expert_config.InputCiphertexts());
+      for (std::size_t dimension_shard = 0;
+           dimension_shard < expert_config.InputCiphertexts();
+           ++dimension_shard) {
+        const std::size_t expert_ct =
+            dispatch_config.expert_layout.CiphertextIndex(rank_block,
+                                                          dimension_shard);
+        expert_inputs.push_back(std::move(
+            compact[expert_index *
+                        dispatch_config.expert_layout.ciphertexts_per_expert +
+                    expert_ct]));
+      }
+      auto result = expert.Evaluate(expert_inputs);
+      evaluation.sample.expert_core_ms += result.timing.core_ms;
+      evaluation.sample.expert_prepare_ms += result.timing.w1.prepare_ms +
+                                             result.timing.w2.prepare_ms;
+      for (auto& output : result.output) {
+        expert_outputs.push_back(std::move(output));
+      }
     }
   }
   evaluation.sample.expert_observed_ms = Milliseconds(start);
@@ -443,12 +471,18 @@ void ValidateCompatibleLayouts(const DispatchConfig& dispatch,
       dispatch.num_experts != combine.num_experts ||
       dispatch.hidden_size != combine.hidden_size ||
       dispatch.top_t != combine.top_t ||
-      dispatch.num_expert_cts != combine.num_expert_cts ||
+      !cheddar::moe::SameSparseExpertLayout(dispatch.expert_layout,
+                                            combine.expert_layout) ||
       expert.input_dim != dispatch.hidden_size ||
       expert.output_dim != combine.hidden_size ||
-      expert.batch_size != dispatch.top_t ||
-      expert.InputCiphertexts() != dispatch.num_expert_cts ||
-      expert.OutputCiphertexts() != combine.num_expert_cts) {
+      expert.batch_size != dispatch.expert_layout.rank_stride ||
+      expert.InputCiphertexts() !=
+          dispatch.expert_layout.num_dimension_shards ||
+      expert.OutputCiphertexts() !=
+          combine.expert_layout.num_dimension_shards ||
+      dispatch.expert_layout.num_rank_blocks *
+              dispatch.expert_layout.rank_stride <
+          dispatch.top_t) {
     throw std::invalid_argument("Dispatch/Expert/Combine layouts do not match");
   }
 }
@@ -470,6 +504,8 @@ int main(int argc, char** argv) {
     std::size_t expert_hidden_size = 64;
     std::size_t polynomial_degree = 127;
     cheddar::moe::Rational capacity_factor{2, 1};
+    auto expert_layout_policy =
+        cheddar::moe::SparseExpertLayoutPolicy::kAuto;
     auto parse_count = [](const std::string& flag, const char* value) {
       try {
         return static_cast<std::size_t>(std::stoull(value));
@@ -500,6 +536,9 @@ int main(int argc, char** argv) {
         expert_hidden_size = parse_count(argument, argv[++index]);
       } else if (argument == "--degree" && index + 1 < argc) {
         polynomial_degree = parse_count(argument, argv[++index]);
+      } else if (argument == "--expert-layout" && index + 1 < argc) {
+        expert_layout_policy =
+            cheddar::moe::ParseSparseExpertLayoutPolicy(argv[++index]);
       } else if (argument == "--check-layout") {
         check_layout = true;
       } else {
@@ -508,6 +547,7 @@ int main(int argc, char** argv) {
                   << " [--num-experts E] [--top-k K]"
                   << " [--capacity-factor CF] [--hidden-size D]"
                   << " [--expert-hidden-size H] [--degree N]"
+                  << " [--expert-layout legacy|rank-blocked|auto]"
                   << " [--warmup N] [--runs N]"
                   << " [--check-layout]" << std::endl;
         return 2;
@@ -539,6 +579,7 @@ int main(int argc, char** argv) {
     dispatch_config.top_t_override = layout.top_t_layout;
     dispatch_config.capacity_factor_numerator = capacity_factor.numerator;
     dispatch_config.capacity_factor_denominator = capacity_factor.denominator;
+    dispatch_config.expert_layout_policy = expert_layout_policy;
     dispatch_config.Init();
 
     CombineConfig combine_config;
@@ -555,13 +596,14 @@ int main(int argc, char** argv) {
         dispatch_config.capacity_factor_numerator;
     combine_config.capacity_factor_denominator =
         dispatch_config.capacity_factor_denominator;
+    combine_config.expert_layout_policy = expert_layout_policy;
     combine_config.Init();
 
     ExpertConfig expert_config;
     expert_config.input_dim = dispatch_config.hidden_size;
     expert_config.hidden_dim = 64;
     expert_config.output_dim = combine_config.hidden_size;
-    expert_config.batch_size = dispatch_config.top_t;
+    expert_config.batch_size = dispatch_config.expert_layout.rank_stride;
     expert_config.hidden_dim = expert_hidden_size;
     expert_config.polynomial_degree = static_cast<int>(polynomial_degree);
     ValidateCompatibleLayouts(dispatch_config, combine_config, expert_config);
@@ -578,6 +620,22 @@ int main(int argc, char** argv) {
               << " D_layout=" << layout.hidden_size_layout
               << " H=" << expert_config.hidden_dim
               << " B=" << expert_config.batch_size
+              << " expert_layout_requested="
+              << cheddar::moe::FormatSparseExpertLayoutPolicy(
+                     dispatch_config.expert_layout.requested_policy)
+              << " expert_layout="
+              << cheddar::moe::FormatSparseExpertLayoutPolicy(
+                     dispatch_config.expert_layout.policy)
+              << " expert_rank_stride="
+              << dispatch_config.expert_layout.rank_stride
+              << " expert_rank_blocks="
+              << dispatch_config.expert_layout.num_rank_blocks
+              << " expert_dims_per_ct="
+              << dispatch_config.expert_layout.dims_per_ciphertext
+              << " expert_dimension_shards="
+              << dispatch_config.expert_layout.num_dimension_shards
+              << " expert_cts_per_expert="
+              << dispatch_config.expert_layout.ciphertexts_per_expert
               << " degree=" << expert_config.polynomial_degree
               << " warmup=" << warmup << " runs=" << runs << std::endl;
     std::cout << "[Layout] dispatch_expert_combine=PASS" << std::endl;
@@ -585,6 +643,12 @@ int main(int argc, char** argv) {
               << " dispatch_compact=1 gelu_output=2 combine_output=0"
               << std::endl;
     if (check_layout) return 0;
+    if (dispatch_config.expert_layout.policy !=
+        cheddar::moe::SparseExpertLayoutPolicy::kLegacyDimensionMajor) {
+      throw std::invalid_argument(
+          "encrypted RotAcc pipeline currently supports only --expert-layout "
+          "legacy");
+    }
 
     GpuMemoryTracker memory;
     memory.Observe("before_environment");
@@ -700,15 +764,22 @@ int main(int argc, char** argv) {
               << "[Memory] maximum_gpu_used_snapshot_mib="
               << static_cast<double>(memory.maximum_used) / kMiB << std::endl;
     std::cout << "[Operations] dispatch_to_expert_cts="
-              << dispatch_config.num_experts * dispatch_config.num_expert_cts
+              << dispatch_config.num_experts *
+                     dispatch_config.expert_layout.ciphertexts_per_expert
               << " expert_w1_pcmms_per_run="
-              << dispatch_config.num_experts * expert_config.HiddenCiphertexts() *
+              << dispatch_config.num_experts *
+                     dispatch_config.expert_layout.num_rank_blocks *
+                     expert_config.HiddenCiphertexts() *
                      expert_config.InputCiphertexts()
               << " expert_w2_pcmms_per_run="
-              << dispatch_config.num_experts * expert_config.OutputCiphertexts() *
+              << dispatch_config.num_experts *
+                     dispatch_config.expert_layout.num_rank_blocks *
+                     expert_config.OutputCiphertexts() *
                      expert_config.HiddenCiphertexts()
               << " expert_bootstraps_per_run="
-              << dispatch_config.num_experts * expert_config.HiddenCiphertexts()
+              << dispatch_config.num_experts *
+                     dispatch_config.expert_layout.num_rank_blocks *
+                     expert_config.HiddenCiphertexts()
               << std::endl;
     std::cout << "[Result] encrypted_dispatch_gelu_combine="
               << (pass ? "PASS" : "FAIL")

@@ -51,6 +51,48 @@ GroupedLanePlan PlanGroupedLanes(std::size_t logical_lanes,
                                  std::size_t physical_lanes,
                                  const char* context);
 
+enum class SparseExpertLayoutPolicy {
+  kLegacyDimensionMajor,
+  kRankBlocked,
+  kAuto,
+};
+
+SparseExpertLayoutPolicy ParseSparseExpertLayoutPolicy(
+    const std::string& value);
+std::string FormatSparseExpertLayoutPolicy(
+    SparseExpertLayoutPolicy policy);
+
+struct SparseExpertLayoutPlan {
+  SparseExpertLayoutPolicy requested_policy =
+      SparseExpertLayoutPolicy::kAuto;
+  SparseExpertLayoutPolicy policy =
+      SparseExpertLayoutPolicy::kLegacyDimensionMajor;
+  std::size_t num_slots = 0;
+  std::size_t hidden_size = 0;
+  std::size_t top_t = 0;
+  std::size_t block_size = 0;
+  std::size_t rank_stride = 0;
+  std::size_t num_rank_blocks = 0;
+  std::size_t dims_per_ciphertext = 0;
+  std::size_t num_dimension_shards = 0;
+  std::size_t ciphertexts_per_expert = 0;
+
+  std::size_t CiphertextIndex(std::size_t rank_block,
+                              std::size_t dimension_shard) const;
+  std::size_t Slot(std::size_t local_dimension,
+                   std::size_t local_rank) const;
+  std::size_t ActiveRanks(std::size_t rank_block,
+                          std::size_t semantic_top_t) const;
+  std::pair<std::size_t, std::size_t> Locate(
+      std::size_t dimension, std::size_t rank) const;
+};
+
+SparseExpertLayoutPlan PlanSparseExpertLayout(
+    std::size_t num_slots, std::size_t hidden_size, std::size_t top_t,
+    std::size_t block_size, SparseExpertLayoutPolicy policy);
+bool SameSparseExpertLayout(const SparseExpertLayoutPlan& left,
+                            const SparseExpertLayoutPlan& right);
+
 enum class MoePaddingPolicy {
   kRouting,
   kDispatchCombine,

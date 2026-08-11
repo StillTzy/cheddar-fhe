@@ -1,5 +1,6 @@
 #include "dispatch_ccmm.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <iomanip>
@@ -154,14 +155,18 @@ StripedMatrix BuildLaneRowToDense(const DispatchConfig& config,
   const std::size_t n = config.block_size;
   const std::size_t period = n * n;
   const std::size_t rank_base = rank_block * n;
+  const bool rank_blocked =
+      config.expert_layout.policy == SparseExpertLayoutPolicy::kRankBlocked;
   for (std::size_t dim_block = 0; dim_block < config.dims_per_ct / n;
        ++dim_block) {
     const std::size_t source_base = Lane(config, dim_block, 0) * period;
     for (std::size_t dim = 0; dim < n; ++dim) {
       for (std::size_t rank = 0;
            rank < n && rank_base + rank < config.top_t; ++rank) {
+        const std::size_t target_rank = rank_blocked ? rank : rank_base + rank;
         const std::size_t target =
-            (dim_block * n + dim) * config.top_t + rank_base + rank;
+            (dim_block * n + dim) * config.expert_layout.rank_stride +
+            target_rank;
         builder.Add(target, source_base + dim * n + rank);
       }
     }
@@ -171,9 +176,9 @@ StripedMatrix BuildLaneRowToDense(const DispatchConfig& config,
 
 StripedMatrix BuildColpackToPackedLaneRow(const DispatchConfig& config,
                                           std::size_t lane_in_group) {
-  const auto packing = PlanGroupedLanes(config.token_cts_per_expert_ct,
-                                        config.num_c_blocks,
-                                        "CCMM dispatch output");
+  const auto packing = PlanGroupedLanes(
+      config.TokenCiphertextsPerDimensionShard(), config.num_c_blocks,
+      "CCMM dispatch output");
   if (lane_in_group >= packing.lanes_per_group) {
     throw std::out_of_range("CCMM output pack lane out of range");
   }
@@ -203,9 +208,11 @@ StripedMatrix BuildPackedLaneRowToDense(const DispatchConfig& config,
   const std::size_t period = n * n;
   const std::size_t dim_blocks = config.dims_per_ct / n;
   const std::size_t rank_base = rank_block * n;
-  const auto packing = PlanGroupedLanes(config.token_cts_per_expert_ct,
-                                        config.num_c_blocks,
-                                        "CCMM dispatch output");
+  const bool rank_blocked =
+      config.expert_layout.policy == SparseExpertLayoutPolicy::kRankBlocked;
+  const auto packing = PlanGroupedLanes(
+      config.TokenCiphertextsPerDimensionShard(), config.num_c_blocks,
+      "CCMM dispatch output");
   for (std::size_t lane_in_group = 0;
        lane_in_group < packing.GroupLaneCount(pack_group);
        ++lane_in_group) {
@@ -219,7 +226,10 @@ StripedMatrix BuildPackedLaneRowToDense(const DispatchConfig& config,
              rank < n && rank_base + rank < config.top_t; ++rank) {
           const std::size_t output_dim =
               pack_lane * config.dims_per_ct + dim_block * n + dim;
-          builder.Add(output_dim * config.top_t + rank_base + rank,
+          const std::size_t target_rank =
+              rank_blocked ? rank : rank_base + rank;
+          builder.Add(output_dim * config.expert_layout.rank_stride +
+                          target_rank,
                       source_base + dim * n + rank);
         }
       }
@@ -253,6 +263,73 @@ void ValidateMasks(const BootContext<RoutingWord>& context,
 }
 
 }  // namespace
+
+void ValidateCCMMDispatchOutputLayout(const DispatchConfig& config) {
+  config.Validate();
+  const std::size_t n = config.block_size;
+  const std::size_t period = n * n;
+  const std::size_t dim_blocks = config.dims_per_ct / n;
+  const auto packing = PlanGroupedLanes(
+      config.TokenCiphertextsPerDimensionShard(), config.num_c_blocks,
+      "CCMM dispatch output validation");
+  const bool grouped = config.TokenCiphertextsPerDimensionShard() >= 4 &&
+                       packing.lanes_per_group > 1;
+  for (std::size_t rank_block = 0; rank_block < config.num_r_blocks;
+       ++rank_block) {
+    const std::size_t rank_base = rank_block * n;
+    const bool rank_blocked =
+        config.expert_layout.policy == SparseExpertLayoutPolicy::kRankBlocked;
+    const std::size_t groups = grouped ? packing.num_groups : 1;
+    for (std::size_t group = 0; group < groups; ++group) {
+      StripedMatrix matrix =
+          grouped ? BuildPackedLaneRowToDense(config, rank_block, group)
+                  : BuildLaneRowToDense(config, rank_block);
+      std::size_t expected_nonzero = 0;
+      const std::size_t group_lanes =
+          grouped ? packing.GroupLaneCount(group) : 1;
+      for (std::size_t lane_in_group = 0; lane_in_group < group_lanes;
+           ++lane_in_group) {
+        const std::size_t pack_lane =
+            grouped ? packing.LogicalLane(group, lane_in_group) : 0;
+        for (std::size_t dim_block = 0; dim_block < dim_blocks; ++dim_block) {
+          const std::size_t source_base =
+              Lane(config, dim_block, grouped ? lane_in_group : 0) * period;
+          for (std::size_t dim = 0; dim < n; ++dim) {
+            for (std::size_t rank = 0;
+                 rank < n && rank_base + rank < config.top_t; ++rank) {
+              const std::size_t output_dim =
+                  pack_lane * config.dims_per_ct + dim_block * n + dim;
+              const std::size_t target_rank =
+                  rank_blocked ? rank : rank_base + rank;
+              const std::size_t target =
+                  output_dim * config.expert_layout.rank_stride + target_rank;
+              const std::size_t source = source_base + dim * n + rank;
+              const int diagonal = static_cast<int>(
+                  (source + config.num_slots - target) % config.num_slots);
+              const auto found = matrix.find(diagonal);
+              if (found == matrix.end() || found->second[target].real() != 1.0) {
+                throw std::logic_error(
+                    "CCMM Dispatch output adapter contract mismatch");
+              }
+              ++expected_nonzero;
+            }
+          }
+        }
+      }
+      std::size_t actual_nonzero = 0;
+      for (const auto& [diagonal, values] : matrix) {
+        (void)diagonal;
+        actual_nonzero += static_cast<std::size_t>(std::count_if(
+            values.begin(), values.end(),
+            [](const Complex& value) { return value.real() != 0.0; }));
+      }
+      if (actual_nonzero != expected_nonzero) {
+        throw std::logic_error(
+            "CCMM Dispatch output adapter has unexpected mappings");
+      }
+    }
+  }
+}
 
 class CCMMDispatch::Impl {
  public:
@@ -298,10 +375,10 @@ class CCMMDispatch::Impl {
         std::sqrt(context->param_.GetRescalePrimeProd(core_output_level));
     output_stage0.clear();
     output_stage1.clear();
-    output_packing = PlanGroupedLanes(config.token_cts_per_expert_ct,
-                                      config.num_c_blocks,
-                                      "CCMM dispatch output");
-    grouped_output = config.token_cts_per_expert_ct >= 4 &&
+    output_packing = PlanGroupedLanes(
+        config.TokenCiphertextsPerDimensionShard(), config.num_c_blocks,
+        "CCMM dispatch output");
+    grouped_output = config.TokenCiphertextsPerDimensionShard() >= 4 &&
                      output_packing.lanes_per_group > 1;
     if (grouped_output) {
       for (std::size_t lane_in_group = 0;
@@ -362,12 +439,14 @@ class CCMMDispatch::Impl {
       request.AddRequest(static_cast<int>(c_block * period), core_output_level);
     }
     if (!grouped_output) {
-      for (std::size_t lane = 1; lane < config.token_cts_per_expert_ct;
+      for (std::size_t lane = 1;
+           lane < config.TokenCiphertextsPerDimensionShard();
            ++lane) {
         request.AddRequest(
             NormalizeRotation(config.num_slots,
                               -static_cast<long long>(
-                                  lane * config.dims_per_ct * config.top_t)),
+                                  lane * config.dims_per_ct *
+                                  config.expert_layout.rank_stride)),
             core_output_level - 1);
       }
     }
@@ -442,6 +521,9 @@ class CCMMDispatch::Impl {
     double reduction_seconds = 0.0;
     double output_stage0_seconds = 0.0;
     double output_stage1_seconds = 0.0;
+    std::size_t jiang_evaluate_calls = 0;
+    std::size_t output_stage0_calls = 0;
+    std::size_t output_stage1_calls = 0;
     auto measure = [&](double& seconds, auto&& operation) {
       if (!profile_stages) {
         operation();
@@ -482,7 +564,8 @@ class CCMMDispatch::Impl {
                                      interface.GetEvkMap());
       }
     });
-    std::vector<Ct> outputs(config.num_experts * config.num_expert_cts);
+    std::vector<Ct> outputs(config.num_experts *
+                            config.expert_layout.ciphertexts_per_expert);
     std::vector<std::uint8_t> output_initialized(outputs.size(), 0);
     const std::size_t period = config.block_size * config.block_size;
     std::vector<Ct> rolling_tau_masks;
@@ -540,7 +623,8 @@ class CCMMDispatch::Impl {
         });
 
         std::vector<Ct> packed_intermediates(
-            config.num_expert_cts * output_packing.num_groups);
+            config.expert_layout.num_dimension_shards *
+            output_packing.num_groups);
         std::vector<std::uint8_t> packed_initialized(
             packed_intermediates.size(), 0);
         for (std::size_t token_ct = 0; token_ct < config.num_token_cts;
@@ -551,6 +635,7 @@ class CCMMDispatch::Impl {
                                    token_lhs_operands[token_ct],
                                    mask_rhs_operands,
                                    interface.GetEvkMap());
+            ++jiang_evaluate_calls;
           });
 
           Ct reduced;
@@ -566,22 +651,37 @@ class CCMMDispatch::Impl {
             }
           });
           const std::size_t pack_lane =
-              token_ct % config.token_cts_per_expert_ct;
-          const std::size_t expert_ct =
-              token_ct / config.token_cts_per_expert_ct;
+              token_ct % config.TokenCiphertextsPerDimensionShard();
+          const std::size_t dimension_shard =
+              token_ct / config.TokenCiphertextsPerDimensionShard();
+          const std::size_t layout_rank_block =
+              config.expert_layout.policy ==
+                      SparseExpertLayoutPolicy::kRankBlocked
+                  ? rank_block
+                  : 0;
+          const std::size_t expert_ct = config.expert_layout.CiphertextIndex(
+              layout_rank_block, dimension_shard);
           const std::size_t output =
-              expert * config.num_expert_cts + expert_ct;
+              expert * config.expert_layout.ciphertexts_per_expert + expert_ct;
           if (!grouped_output) {
+            Ct lane_row;
             measure(output_stage0_seconds, [&] {
-              Ct dense = FusedAdapter(*output_stage0.front(),
-                                      *output_stage1[rank_block], reduced);
+              output_stage0.front()->Evaluate(context, lane_row, reduced,
+                                              interface.GetEvkMap());
+              ++output_stage0_calls;
+            });
+            measure(output_stage1_seconds, [&] {
+              Ct dense = FinishSharedAdapter(*output_stage1[rank_block],
+                                             lane_row, reduced.GetScale());
+              ++output_stage1_calls;
               if (pack_lane != 0) {
                 dense = RotateOrCopy(
                     dense, NormalizeRotation(
                                config.num_slots,
                                -static_cast<long long>(pack_lane *
                                                        config.dims_per_ct *
-                                                       config.top_t)));
+                                                       config.expert_layout
+                                                           .rank_stride)));
               }
               utils::CkksOps(context, interface)
                   .Accumulate(outputs[output], output_initialized[output],
@@ -593,11 +693,12 @@ class CCMMDispatch::Impl {
           const auto [pack_group, lane_in_group] =
               output_packing.Locate(pack_lane);
           const std::size_t intermediate =
-              expert_ct * output_packing.num_groups + pack_group;
+              dimension_shard * output_packing.num_groups + pack_group;
           measure(output_stage0_seconds, [&] {
             Ct output_part;
             output_stage0[lane_in_group]->Evaluate(
                 context, output_part, reduced, interface.GetEvkMap());
+            ++output_stage0_calls;
             utils::CkksOps(context, interface)
                 .Accumulate(packed_intermediates[intermediate],
                             packed_initialized[intermediate],
@@ -606,15 +707,16 @@ class CCMMDispatch::Impl {
         }
 
         if (!grouped_output) continue;
-        for (std::size_t expert_ct = 0; expert_ct < config.num_expert_cts;
-             ++expert_ct) {
-          bool expert_ct_initialized = false;
+        for (std::size_t dimension_shard = 0;
+             dimension_shard < config.expert_layout.num_dimension_shards;
+             ++dimension_shard) {
+          bool dimension_shard_initialized = false;
           for (std::size_t pack_group = 0;
                pack_group < output_packing.num_groups; ++pack_group) {
             const std::size_t intermediate =
-                expert_ct * output_packing.num_groups + pack_group;
+                dimension_shard * output_packing.num_groups + pack_group;
             if (!packed_initialized[intermediate]) continue;
-            expert_ct_initialized = true;
+            dimension_shard_initialized = true;
             const std::size_t transform_index =
                 rank_block * output_packing.num_groups + pack_group;
             measure(output_stage1_seconds, [&] {
@@ -622,19 +724,29 @@ class CCMMDispatch::Impl {
               output_stage1[transform_index]->Evaluate(
                   context, unscaled, packed_intermediates[intermediate],
                   interface.GetEvkMap());
+              ++output_stage1_calls;
               Ct dense;
               context->Rescale(dense, unscaled);
               dense.SetScale(
                   packed_intermediates[intermediate].GetScale() /
                   output_stage0.front()->GetPlaintextScale());
+              const std::size_t layout_rank_block =
+                  config.expert_layout.policy ==
+                          SparseExpertLayoutPolicy::kRankBlocked
+                      ? rank_block
+                      : 0;
+              const std::size_t expert_ct =
+                  config.expert_layout.CiphertextIndex(layout_rank_block,
+                                                       dimension_shard);
               const std::size_t output =
-                  expert * config.num_expert_cts + expert_ct;
+                  expert * config.expert_layout.ciphertexts_per_expert +
+                  expert_ct;
               utils::CkksOps(context, interface)
                   .Accumulate(outputs[output], output_initialized[output],
                               std::move(dense));
             });
           }
-          if (!expert_ct_initialized) {
+          if (!dimension_shard_initialized) {
             throw std::logic_error("CCMM output group was not initialized");
           }
         }
@@ -649,9 +761,12 @@ class CCMMDispatch::Impl {
                 << " mask_adapter_s=" << mask_adapter_seconds
                 << " mask_rhs_s=" << mask_rhs_seconds
                 << " jiang_evaluate_s=" << jiang_seconds
+                << " jiang_evaluate_calls=" << jiang_evaluate_calls
                 << " cblock_reduction_s=" << reduction_seconds
                 << " output_stage0_s=" << output_stage0_seconds
+                << " output_stage0_calls=" << output_stage0_calls
                 << " output_stage1_s=" << output_stage1_seconds
+                << " output_stage1_calls=" << output_stage1_calls
                 << std::endl;
     }
     if (debug_handler && !outputs.empty()) {

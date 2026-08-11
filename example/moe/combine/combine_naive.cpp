@@ -10,10 +10,6 @@
 namespace cheddar::moe {
 namespace {
 
-bool IsPowerOfTwo(std::size_t value) {
-  return value != 0 && (value & (value - 1)) == 0;
-}
-
 int NormalizeRotation(std::size_t slots, long long rotation) {
   const long long modulus = static_cast<long long>(slots);
   rotation %= modulus;
