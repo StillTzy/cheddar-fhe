@@ -1145,6 +1145,7 @@ struct Options {
   bool stress_input = false;
   bool retain_routing_key_residency = false;
   bool profile_ccmm = false;
+  bool expert_layout_explicit = false;
   int exact_score_level = 4;
   std::size_t warmup = 1;
   std::size_t runs = 1;
@@ -1169,10 +1170,11 @@ Options Parse(int argc, char** argv) {
     else if (argument == "--retain-routing-key-residency")
       options.retain_routing_key_residency = true;
     else if (argument == "--profile-ccmm") options.profile_ccmm = true;
-    else if (argument == "--expert-layout")
+    else if (argument == "--expert-layout") {
       options.config.expert_layout_policy =
           cheddar::moe::ParseSparseExpertLayoutPolicy(next(index));
-    else if (argument == "--exact-score-level")
+      options.expert_layout_explicit = true;
+    } else if (argument == "--exact-score-level")
       options.exact_score_level = std::stoi(next(index));
     else if (argument == "--warmup") options.warmup = std::stoull(next(index));
     else if (argument == "--runs") options.runs = std::stoull(next(index));
@@ -1204,6 +1206,12 @@ Options Parse(int argc, char** argv) {
   }
   if (options.exact_score_level < 3) {
     throw std::invalid_argument("--exact-score-level must be at least 3");
+  }
+  if (!options.expert_layout_explicit) {
+    options.config.expert_layout_policy =
+        options.method == "ccmm"
+            ? cheddar::moe::SparseExpertLayoutPolicy::kRankBlocked
+            : cheddar::moe::SparseExpertLayoutPolicy::kLegacyDimensionMajor;
   }
   const auto plan = cheddar::moe::PlanMoeLayout(
       {.sequence_length = options.config.sequence_length,

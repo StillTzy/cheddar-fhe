@@ -904,6 +904,7 @@ struct Options {
   bool integrated = false;
   bool check_layout = false;
   bool profile_stages = false;
+  bool expert_layout_explicit = false;
   std::string parameters =
       std::string(MOE_PARAMETER_DIR) + "/" +
       cheddar::moe::kDefaultParameterFilename;
@@ -929,10 +930,11 @@ Options Parse(int argc, char** argv) {
       options.check_layout = true;
     else if (arg == "--profile-stages")
       options.profile_stages = true;
-    else if (arg == "--expert-layout")
+    else if (arg == "--expert-layout") {
       options.config.expert_layout_policy =
           cheddar::moe::ParseSparseExpertLayoutPolicy(next());
-    else if (arg == "--parameters")
+      options.expert_layout_explicit = true;
+    } else if (arg == "--parameters")
       options.parameters = next();
     else if (arg == "--debug-dir")
       options.debug_dir = next();
@@ -961,6 +963,12 @@ Options Parse(int argc, char** argv) {
   }
   if (options.runs == 0) {
     throw std::invalid_argument("--runs must be positive");
+  }
+  if (!options.expert_layout_explicit) {
+    options.config.expert_layout_policy =
+        options.method == "ccmm"
+            ? cheddar::moe::SparseExpertLayoutPolicy::kRankBlocked
+            : cheddar::moe::SparseExpertLayoutPolicy::kLegacyDimensionMajor;
   }
   const auto plan = cheddar::moe::PlanMoeLayout(
       {.sequence_length = options.config.sequence_length,
