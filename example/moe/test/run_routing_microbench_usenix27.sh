@@ -10,7 +10,9 @@ RUN_ROOT=${1%/}
 RAW_ROOT="$RUN_ROOT/raw/micro/routing"
 COMMAND_LOG="$RUN_ROOT/commands.log"
 PROGRESS_LOG="$RUN_ROOT/metadata/benchmark-progress.log"
-PARAMETERS=parameters/bootparam_40_64bit.json
+BUILD_DIR=${BUILD_DIR:-build-moe32}
+PARAMETERS=${PARAMETERS:-parameters/bootparam_40.json}
+SAMPLES=(01)
 : "${EXPECTED_GPU_UUID:?Set EXPECTED_GPU_UUID to the physical GPU UUID}"
 
 mapfile -t visible_gpu_uuids < <(
@@ -32,7 +34,8 @@ if (( initial_memory_mib > 100 || initial_utilization > 5 )); then
   exit 1
 fi
 
-mkdir -p "$RAW_ROOT" "$RUN_ROOT/summary" "$RUN_ROOT/derived"
+mkdir -p "$RAW_ROOT" "$RUN_ROOT/metadata" "$RUN_ROOT/summary" \
+  "$RUN_ROOT/derived"
 
 timestamp() {
   date -u +%Y-%m-%dT%H:%M:%SZ
@@ -140,14 +143,14 @@ run_sample() {
   progress "DONE method=$method E=$experts K=$top_k G=$group_size sample=$sample_id"
 }
 
-progress "FORMAL ROUTING BENCHMARK BEGIN gpu_uuid=$EXPECTED_GPU_UUID rmm_initial_pool_fraction=0.90"
+progress "FORMAL ROUTING BENCHMARK BEGIN gpu_uuid=$EXPECTED_GPU_UUID build_dir=$BUILD_DIR parameters=$PARAMETERS samples=${#SAMPLES[@]} rmm_initial_pool_fraction=0.90"
 
 # Gate+Softmax depends on E and G, not K. E=64 samples are shared by K=4/6.
 for experts in 64 8 16; do
   for group_size in 32 64 128 256; do
-    for sample in 01 02; do
+    for sample in "${SAMPLES[@]}"; do
       run_sample softmax "$experts" shared "$group_size" "$sample" \
-        ./build/example/moe/test_softmax \
+        "$BUILD_DIR/example/moe/test_softmax" \
         --parameters "$PARAMETERS" --skip-routing --input-dim 2048 \
         --num-experts "$experts" --sequence-length "$group_size" \
         --top-k 2 --capacity-factor 2
@@ -162,9 +165,9 @@ for case_spec in '64 4' '64 6' '8 2' '16 2'; do
     routing_top_k=8
   fi
   for group_size in 32 64 128 256; do
-    for process in 01 02; do
-      run_sample comparison-reuse "$experts" "$top_k" "$group_size" "$process" \
-        ./build/example/moe/test_routing \
+    for sample in "${SAMPLES[@]}"; do
+      run_sample comparison-reuse "$experts" "$top_k" "$group_size" "$sample" \
+        "$BUILD_DIR/example/moe/test_routing" \
         --parameters "$PARAMETERS" --sequence-length "$group_size" \
         --num-experts "$experts" --top-k "$routing_top_k" --capacity-factor 2 \
         --warmup-runs 1 --runs 1 --separated-scores
@@ -175,9 +178,9 @@ done
 for case_spec in '64 4' '64 6' '8 2' '16 2'; do
   read -r experts top_k <<< "$case_spec"
   for group_size in 32 64 128 256; do
-    for sample in 01 02; do
+    for sample in "${SAMPLES[@]}"; do
       run_sample bitonic "$experts" "$top_k" "$group_size" "$sample" \
-        ./build/example/moe/test_routing_bitonic \
+        "$BUILD_DIR/example/moe/test_routing_bitonic" \
         --parameter "$PARAMETERS" --sequence-length "$group_size" \
         --num-experts "$experts" --top-k "$top_k" --capacity-factor 2 \
         --separated-scores
@@ -192,9 +195,9 @@ for case_spec in '64 4' '64 6' '8 2' '16 2'; do
     routing_top_k=8
   fi
   for group_size in 32 64 128; do
-    for sample in 01 02; do
+    for sample in "${SAMPLES[@]}"; do
       run_sample ranking-independent "$experts" "$top_k" "$group_size" "$sample" \
-        ./build/example/moe/test_routing_ranking_independent \
+        "$BUILD_DIR/example/moe/test_routing_ranking_independent" \
         --parameter "$PARAMETERS" --sequence-length "$group_size" \
         --num-experts "$experts" --top-k "$routing_top_k" --capacity-factor 2 \
         --separated-scores

@@ -108,11 +108,23 @@ class CompositeSign::Impl {
         throw std::invalid_argument("Insufficient level for composite sign stage " +
                                     std::to_string(index));
       }
+      const int stage_output_level = current_level - stage.depth;
+      auto coefficients = stage.coefficients;
+      if (BootAfter(index)) {
+        const double boot_gain_correction =
+            context->param_.GetScale(stage_output_level) /
+            context->param_.GetScale(boot_level);
+        for (double& coefficient : coefficients) {
+          coefficient *= boot_gain_correction;
+        }
+        pipeline->bootstrap_gains.emplace(index,
+                                          1.0 / boot_gain_correction);
+      }
       pipeline->polynomials.push_back(std::make_unique<EvalPoly<Word>>(
-          stage.coefficients, current_level, current_scale, current_scale,
+          coefficients, current_level, current_scale, current_scale,
           true));
       pipeline->polynomials.back()->Compile(context);
-      current_level -= stage.depth;
+      current_level = stage_output_level;
       if (BootAfter(index)) {
         current_level = boot_level;
         current_scale = context->param_.GetScale(boot_level);
@@ -122,8 +134,12 @@ class CompositeSign::Impl {
 
     for (const double input : {-0.75, -0.5, -0.25, 0.25, 0.5, 0.75}) {
       double output = input;
-      for (const auto& polynomial : pipeline->polynomials) {
-        output = polynomial->PlainEvaluate(output);
+      for (std::size_t index = 0; index < pipeline->polynomials.size();
+           ++index) {
+        output = pipeline->polynomials[index]->PlainEvaluate(output);
+        if (BootAfter(index)) {
+          output *= pipeline->bootstrap_gains.at(index);
+        }
       }
       const double expected = input < 0.0 ? -0.5 : 0.5;
       if (!std::isfinite(output) ||
@@ -186,6 +202,7 @@ class CompositeSign::Impl {
 
   struct Pipeline {
     std::vector<std::unique_ptr<EvalPoly<Word>>> polynomials;
+    std::map<std::size_t, double> bootstrap_gains;
     int output_level = -1;
   };
 

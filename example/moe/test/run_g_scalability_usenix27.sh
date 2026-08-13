@@ -10,8 +10,14 @@ RUN_ROOT=${1%/}
 RAW_ROOT="$RUN_ROOT/raw/g_scalability"
 COMMAND_LOG="$RUN_ROOT/commands.log"
 PROGRESS_LOG="$RUN_ROOT/metadata/benchmark-progress.log"
-PARAMETERS=parameters/bootparam_40_64bit.json
+BUILD_DIR=${BUILD_DIR:-build-moe32}
+PARAMETERS=${PARAMETERS:-parameters/bootparam_40.json}
 : "${EXPECTED_GPU_UUID:?Set EXPECTED_GPU_UUID to the physical GPU UUID}"
+
+ROUTING_SOURCE_ROOT=${ROUTING_SOURCE_ROOT:-/workspace/experiment-results/round2/routing32_fused_20260811T180920Z}
+DISPATCH_COMBINE_SOURCE_ROOT=${DISPATCH_COMBINE_SOURCE_ROOT:-/workspace/experiment-results/round2/remaining32_20260812}
+SENSITIVITY_SOURCE_ROOT=${SENSITIVITY_SOURCE_ROOT:-$DISPATCH_COMBINE_SOURCE_ROOT}
+MAIN_SOURCE_ROOT=${MAIN_SOURCE_ROOT:-/workspace/experiment-results/round2/main32_f36a00d/gpu4_qwen}
 
 mapfile -t visible_gpu_uuids < <(
   nvidia-smi --query-gpu=uuid --format=csv,noheader,nounits
@@ -59,22 +65,22 @@ write_reuse_manifest() {
     return
   fi
 
-  printf '%s\n' \
-    $'model\tgroup_size\tcomponent\tsource\tprovenance\tnote' \
-    $'qwen,deepseek\t64,128,256\tfrontend\t20260806T123816Z_c7b2638dfce8_routing\tmeasured_cheddar\tE_layout=64 frontend; independent of K' \
-    $'qwen,deepseek\t64,128\trouting\t20260806T123816Z_c7b2638dfce8_routing\tmeasured_cheddar\tcomparison-reuse core plus shared frontend' \
-    $'qwen,deepseek\t256\trouting\tdocs/round1/usenix27_routing_microbenchmark_results.md\tderived_oom_scale\tkept only as an audit fallback; the new run retries this point' \
-    $'qwen,deepseek\t64,128,256\tdispatch,combine\t20260807T091929Z_dispatch_combine_c7b2638dfce8\tmeasured_cheddar\tCCMM two-process medians' \
-    $'qwen\t64\tregular_expert\t20260808T_sensitivity_20260808T084801Z B=8\tmeasured_cheddar\tD=2048,H=1408,SwiGLU' \
-    $'qwen\t128\tregular_expert\t20260808T_main_dc1847a8d7c2 B=16\tmeasured_cheddar\tD=2048,H=1408,SwiGLU' \
-    $'qwen\t256\tregular_expert\t20260808T_main_dc1847a8d7c2 qwen B=16\tderived_rank_blocks\tD=2048,H=1408,SwiGLU; B16 core x2' \
-    $'qwen\t512\tregular_expert\t20260808T_main_dc1847a8d7c2 qwen B=16\tderived_rank_blocks\tD=2048,H=1408,SwiGLU; B16 core x4' \
-    $'deepseek\t64\tregular_expert\t20260808T_main_dc1847a8d7c2 qwen B=16\tmeasured_cheddar\tD=2048,H=1408,SwiGLU; same physical geometry' \
-    $'deepseek\t128\tregular_expert\t20260808T_main_dc1847a8d7c2 qwen B=16\tderived_rank_blocks\tD=2048,H=1408,SwiGLU; B16 core x2' \
-    $'deepseek\t256\tregular_expert\t20260808T_main_dc1847a8d7c2 qwen B=16\tderived_rank_blocks\tD=2048,H=1408,SwiGLU; B16 core x4' \
-    $'deepseek\t512\tregular_expert\t20260808T_main_dc1847a8d7c2 qwen B=16\tderived_rank_blocks\tD=2048,H=1408,SwiGLU; B16 core x8' \
-    $'qwen,deepseek\t128\tshared_expert\t20260808T_main_dc1847a8d7c2\tderived_oom_scale\tstandalone encrypted runs OOM before core timing' \
-    > "$manifest"
+  {
+    printf '%s\n' $'model\tgroup_size\tcomponent\tsource\tprovenance\tnote'
+    printf 'qwen,deepseek\t64,128,256\tfrontend\t%s\tmeasured_cheddar32\tE_layout=64 frontend; independent of K\n' "$ROUTING_SOURCE_ROOT"
+    printf 'qwen,deepseek\t64,128\trouting\t%s\tmeasured_cheddar32\tcomparison-reuse core plus shared frontend\n' "$ROUTING_SOURCE_ROOT"
+    printf 'qwen,deepseek\t256\trouting\tdocs/round2/usenix27_routing_microbenchmark_results.md\tderived_oom_scale\t32-bit run OOM; scaled from measured G=128 using audited round-1 growth ratio\n'
+    printf 'qwen,deepseek\t64,128,256\tdispatch,combine\t%s\tmeasured_cheddar32\tCCMM one-process samples\n' "$DISPATCH_COMBINE_SOURCE_ROOT"
+    printf 'qwen\t64\tregular_expert\t%s B=8\tmeasured_cheddar32\tD=2048,H=1408,SwiGLU\n' "$SENSITIVITY_SOURCE_ROOT"
+    printf 'qwen\t128\tregular_expert\t%s B=16\tmeasured_cheddar32\tD=2048,H=1408,SwiGLU\n' "$MAIN_SOURCE_ROOT"
+    printf 'qwen\t256\tregular_expert\t%s qwen B=16\tderived_rank_blocks\tD=2048,H=1408,SwiGLU; B16 core x2\n' "$MAIN_SOURCE_ROOT"
+    printf 'qwen\t512\tregular_expert\t%s qwen B=16\tderived_rank_blocks\tD=2048,H=1408,SwiGLU; B16 core x4\n' "$MAIN_SOURCE_ROOT"
+    printf 'deepseek\t64\tregular_expert\t%s qwen B=16\tmeasured_cheddar32\tD=2048,H=1408,SwiGLU; same physical geometry\n' "$MAIN_SOURCE_ROOT"
+    printf 'deepseek\t128\tregular_expert\t%s qwen B=16\tderived_rank_blocks\tD=2048,H=1408,SwiGLU; B16 core x2\n' "$MAIN_SOURCE_ROOT"
+    printf 'deepseek\t256\tregular_expert\t%s qwen B=16\tderived_rank_blocks\tD=2048,H=1408,SwiGLU; B16 core x4\n' "$MAIN_SOURCE_ROOT"
+    printf 'deepseek\t512\tregular_expert\t%s qwen B=16\tderived_rank_blocks\tD=2048,H=1408,SwiGLU; B16 core x8\n' "$MAIN_SOURCE_ROOT"
+    printf 'qwen,deepseek\t128\tshared_expert\t%s\tderived_oom_scale\tstandalone encrypted runs OOM before core timing\n' "$MAIN_SOURCE_ROOT"
+  } > "$manifest"
 }
 
 validate_sample() {
@@ -179,39 +185,40 @@ write_reuse_manifest
 
 SAMPLES=(01)
 
-progress "FORMAL G SCALABILITY MISSING-POINT BENCHMARK BEGIN gpu_uuid=$EXPECTED_GPU_UUID samples=${#SAMPLES[@]}"
+progress "FORMAL G SCALABILITY MISSING-POINT BENCHMARK BEGIN gpu_uuid=$EXPECTED_GPU_UUID build_dir=$BUILD_DIR parameters=$PARAMETERS samples=${#SAMPLES[@]}"
 
 # Qwen E=60 pads to the same physical E_layout=64 frontend as DeepSeek.
 # Frontend is independent of K, so this one point is shared by both models.
 for sample in "${SAMPLES[@]}"; do
   run_sample frontend E64_G512 "$sample" \
-    ./build/example/moe/test_softmax \
+    "$BUILD_DIR/example/moe/test_softmax" \
     --parameters "$PARAMETERS" --skip-routing --input-dim 2048 \
     --num-experts 64 --sequence-length 512 --top-k 4 --capacity-factor 2
 done
 
-# G=256 is retried because the old run only produced an OOM-derived routing
-# value. G=512 has no prior Cheddar routing timing.
+# Round 2 already retried G=256 and confirmed OOM for both physical routing
+# shapes. Keep the documented derived values and only attempt the missing
+# G=512 points here.
 for point_spec in \
-    'qwen_G256 64 4 256' 'qwen_G512 64 4 512' \
-    'deepseek_G256 64 6 256' 'deepseek_G512 64 6 512'; do
-  read -r point experts top_k group_size <<< "$point_spec"
+    'qwen_G512 64 4 512' 'deepseek_G512 64 8 512'; do
+  read -r point experts routing_top_k group_size <<< "$point_spec"
   for sample in "${SAMPLES[@]}"; do
     run_sample routing "$point" "$sample" \
-      ./build/example/moe/test_routing \
+      "$BUILD_DIR/example/moe/test_routing" \
       --parameters "$PARAMETERS" --sequence-length "$group_size" \
-      --num-experts "$experts" --top-k "$top_k" --capacity-factor 2 \
+      --num-experts "$experts" --top-k "$routing_top_k" --capacity-factor 2 \
       --warmup-runs 1 --runs 1 --separated-scores
   done
 done
 
-# G<=256 CCMM Dispatch/Combine points already have two-process measurements.
+# G<=256 CCMM Dispatch/Combine points are measured by the round-2 one-sample
+# dispatch/combine runner launched before this script.
 for point_spec in 'qwen_G512 64 4' 'deepseek_G512 64 6'; do
   read -r point experts top_k <<< "$point_spec"
   for component in dispatch combine; do
     for sample in "${SAMPLES[@]}"; do
       run_sample "$component" "$point" "$sample" \
-        ./build/example/moe/test_"$component" --method ccmm \
+        "$BUILD_DIR/example/moe/test_$component" --method ccmm \
         --parameters "$PARAMETERS" --sequence-length 512 \
         --num-experts "$experts" --top-k "$top_k" --capacity-factor 2 \
         --hidden-size 2048 --warmup 1 --runs 1
@@ -223,7 +230,7 @@ done
 # audited OOM logs. Qwen H=5632/B=128 also OOMs. The only smaller, previously
 # untried Shared Expert shape is Qwen at G=64, so attempt it once.
 run_sample expert qwen_shared_G64 01 \
-  ./build/example/moe/test_expert --parameters "$PARAMETERS" \
+  "$BUILD_DIR/example/moe/test_expert" --parameters "$PARAMETERS" \
   --activation swiglu --input-dim 2048 --hidden-dim 5632 \
   --output-dim 2048 --batch-size 64
 

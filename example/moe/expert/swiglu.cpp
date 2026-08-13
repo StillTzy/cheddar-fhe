@@ -22,6 +22,30 @@ double Milliseconds(Clock::time_point start) {
       .count();
 }
 
+int PolynomialDepth(int degree) {
+  int depth = 0;
+  for (unsigned value = static_cast<unsigned>(degree); value != 0;
+       value >>= 1) {
+    ++depth;
+  }
+  return depth;
+}
+
+int CommonMultiplicationLevel(const BootContext<RoutingWord>& context,
+                              int left_level, int right_level) {
+  int target_level = std::min(left_level, right_level);
+  while (target_level >= 1 &&
+         (!context.IsMultUnsafeCompatible(left_level, target_level) ||
+          !context.IsMultUnsafeCompatible(right_level, target_level))) {
+    --target_level;
+  }
+  if (target_level < 1) {
+    throw std::invalid_argument(
+        "SwiGLU operands have no rescalable common multiplication level");
+  }
+  return target_level;
+}
+
 void CopyCiphertexts(std::shared_ptr<BootContext<RoutingWord>> context,
                      std::vector<Ciphertext<RoutingWord>>& destination,
                      const std::vector<Ciphertext<RoutingWord>>& source) {
@@ -87,7 +111,11 @@ class SwiGluExpert::Impl {
     up2 = std::make_unique<StreamingLinear>(
         context, interface, config, config.input_dim, config.hidden_dim,
         data.up2, input_level);
-    const int gate_level = fresh_level - 7 - 1;
+    activation_output_level =
+        fresh_level - PolynomialDepth(config.polynomial_degree);
+    gate_multiplication_level = CommonMultiplicationLevel(
+        *context, activation_output_level, fresh_level);
+    const int gate_level = gate_multiplication_level - 1;
     down = std::make_unique<StreamingLinear>(
         context, interface, config, config.hidden_dim, config.output_dim,
         data.down, gate_level);
@@ -142,7 +170,15 @@ class SwiGluExpert::Impl {
     start = Clock::now();
     std::vector<Ct> gate(first.size());
     for (std::size_t index = 0; index < gate.size(); ++index) {
-      const int level = utils::Level(*context, first[index]);
+      const int first_level = utils::Level(*context, first[index]);
+      const int second_level = utils::Level(*context, second[index]);
+      const int level =
+          CommonMultiplicationLevel(*context, first_level, second_level);
+      if (first_level != activation_output_level ||
+          level != gate_multiplication_level) {
+        throw std::logic_error("SwiGLU runtime level plan changed after Prepare");
+      }
+      context->AssertSameScale(first[index], second[index]);
       Ct product;
       context->MultUnsafe(product, first[index], second[index], level);
       context->RelinearizeRescale(gate[index], product,
@@ -165,6 +201,8 @@ class SwiGluExpert::Impl {
   UserInterface<Word>& interface;
   ExpertConfig config;
   int input_level = -1;
+  int activation_output_level = -1;
+  int gate_multiplication_level = -1;
   std::unique_ptr<EvalPoly<Word>> activation;
   std::unique_ptr<StreamingLinear> up1;
   std::unique_ptr<StreamingLinear> up2;

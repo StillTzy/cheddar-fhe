@@ -1,19 +1,40 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 1 ]]; then
-  echo "Usage: $0 /workspace/experiment-results/usenix27/RUN_ID" >&2
+RUN_MODE=${RUN_MODE:-fill}
+if [[ $# -ge 2 && $1 == --mode ]]; then
+  RUN_MODE=$2
+  shift 2
+fi
+if [[ $# -ne 1 || ($RUN_MODE != fill && $RUN_MODE != full) ]]; then
+  echo "Usage: $0 [--mode fill|full] /workspace/experiment-results/RUN_ID" >&2
   exit 2
 fi
 
 RUN_ROOT=${1%/}
+if [[ -e $RUN_ROOT && ! -d $RUN_ROOT ]]; then
+  echo "Result root exists but is not a directory: $RUN_ROOT" >&2
+  exit 2
+fi
+if [[ $RUN_MODE == full && -d $RUN_ROOT ]] &&
+    find "$RUN_ROOT" -mindepth 1 -print -quit | grep -q .; then
+  echo "Full mode requires a new or empty result root: $RUN_ROOT" >&2
+  exit 2
+fi
+
 RAW_ROOT="$RUN_ROOT/raw/main"
 COMMAND_LOG="$RUN_ROOT/commands.log"
 PROGRESS_LOG="$RUN_ROOT/metadata/benchmark-progress.log"
 BUILD_DIR=${BUILD_DIR:-build-moe32}
 PARAMETERS=${PARAMETERS:-parameters/bootparam_40.json}
 MODELS=${MODELS:-qwen,deepseek,gpt_style,granite}
+RUN_SHARED_EXPERT=${RUN_SHARED_EXPERT:-1}
 : "${EXPECTED_GPU_UUID:?Set EXPECTED_GPU_UUID to the physical GPU UUID}"
+
+if [[ $RUN_SHARED_EXPERT != 0 && $RUN_SHARED_EXPERT != 1 ]]; then
+  echo "RUN_SHARED_EXPERT must be 0 or 1" >&2
+  exit 2
+fi
 
 mapfile -t visible_gpu_uuids < <(
   nvidia-smi --query-gpu=uuid --format=csv,noheader,nounits
@@ -49,10 +70,21 @@ model_enabled() {
   [[ ",$MODELS," == *",$1,"* ]]
 }
 
+archive_attempt() {
+  local path=$1
+  local reason=$2
+  local history_dir
+  history_dir="$(dirname "$path")/attempt-history"
+  mkdir -p "$history_dir"
+  ARCHIVED_ATTEMPT="$history_dir/$(basename "$path").${reason}_$(date -u +%Y%m%dT%H%M%SZ)"
+  mv -- "$path" "$ARCHIVED_ATTEMPT"
+}
+
 validate_sample() {
   local component=$1
   local method=$2
   local output=$3
+  local model=$4
   case "$component:$method" in
     frontend:softmax)
       grep -q '^\[Result\] PASS$' "$output" &&
@@ -60,11 +92,19 @@ validate_sample() {
       ;;
     routing:comparison-reuse)
       [[ $(grep -c '^\[Benchmark\] measured 1/1 = ' "$output" || true) -eq 1 ]] &&
-        grep -q '^\[Verification\] accuracy=' "$output"
+        grep -q '^\[Verification\] accuracy=.*false_positive=0, false_negative=0$' \
+          "$output" &&
+        { [[ $model != qwen ]] ||
+          grep -q '^Cheddar MoE comparison-reuse routing: .*experts_model=64,' \
+            "$output"; }
       ;;
     routing:ranking-independent)
       grep -q '^\[Benchmark\] ranking-independent routing seconds=' "$output" &&
-        grep -q '^\[Verification\] ranking-independent support_errors=0' "$output"
+        grep -q '^\[Verification\] ranking-independent support_errors=0' \
+          "$output" &&
+        { [[ $model != qwen ]] ||
+          grep -q '^Cheddar ranking-independent routing baseline .*E_model=64,' \
+            "$output"; }
       ;;
     dispatch:ccmm)
       grep -q '^\[Benchmark\] ccmm samples=' "$output" &&
@@ -102,18 +142,24 @@ run_sample() {
   local partial="$output.partial"
   mkdir -p "$output_dir"
 
-  if [[ -f "$output" ]]; then
-    progress "SKIP model=$model component=$component method=$method sample=$sample_id"
-    return
+  if [[ -f $output ]]; then
+    if validate_sample "$component" "$method" "$output" "$model"; then
+      progress "SKIP_VALID model=$model component=$component method=$method sample=$sample_id"
+      return
+    fi
+    archive_attempt "$output" invalid
+    progress "RETRY_INVALID model=$model component=$component method=$method sample=$sample_id archived=$ARCHIVED_ATTEMPT"
   fi
-  if [[ -e "$partial" ]]; then
-    local interrupted="${output%.log}.interrupted_$(date -u +%Y%m%dT%H%M%SZ)"
-    mv "$partial" "$interrupted"
-    progress "RETRY model=$model component=$component method=$method sample=$sample_id archived=$interrupted"
+  if [[ -e $partial ]]; then
+    archive_attempt "$partial" interrupted
+    progress "RETRY_PARTIAL model=$model component=$component method=$method sample=$sample_id archived=$ARCHIVED_ATTEMPT"
   fi
   if compgen -G "${output%.log}.failed_*" > /dev/null; then
-    progress "SKIP_FAILED model=$model component=$component method=$method sample=$sample_id"
-    return
+    local failed
+    for failed in "${output%.log}.failed_"*; do
+      archive_attempt "$failed" failed
+      progress "RETRY_FAILED model=$model component=$component method=$method sample=$sample_id archived=$ARCHIVED_ATTEMPT"
+    done
   fi
 
   printf '[%s] model=%q component=%q method=%q sample=%q command=' \
@@ -134,14 +180,16 @@ run_sample() {
     printf '[%s] status=%d log=%s\n' "$(timestamp)" "$status" \
       "$failed_log" >> "$COMMAND_LOG"
     progress "FAIL_CONTINUE model=$model component=$component method=$method sample=$sample_id exit=$status log=$failed_log"
+    ((FAILURES += 1))
     return
   fi
-  if ! validate_sample "$component" "$method" "$partial"; then
+  if ! validate_sample "$component" "$method" "$partial" "$model"; then
     local failed_log="${output%.log}.failed_validation"
     mv "$partial" "$failed_log"
     printf '[%s] status=validation-failed log=%s\n' "$(timestamp)" \
       "$failed_log" >> "$COMMAND_LOG"
     progress "FAIL_CONTINUE model=$model component=$component method=$method sample=$sample_id validation log=$failed_log"
+    ((FAILURES += 1))
     return
   fi
 
@@ -231,18 +279,23 @@ run_expert() {
 }
 
 SAMPLES=(01)
+FAILURES=0
 
-progress "FORMAL MAIN RESULT MISSING-POINT BENCHMARK BEGIN gpu_uuid=$EXPECTED_GPU_UUID samples=${#SAMPLES[@]} models=$MODELS build_dir=$BUILD_DIR parameters=$PARAMETERS methods=comparison-reuse+ccmm,ranking-independent+naive"
+progress "FORMAL MAIN RESULT BENCHMARK BEGIN mode=$RUN_MODE gpu_uuid=$EXPECTED_GPU_UUID samples=${#SAMPLES[@]} models=$MODELS build_dir=$BUILD_DIR parameters=$PARAMETERS methods=comparison-reuse+ccmm,ranking-independent+naive"
 
 for sample in "${SAMPLES[@]}"; do
   if model_enabled qwen; then
     run_expert qwen regular swiglu 2048 1408 16 1 "$sample"
-    run_expert qwen shared swiglu 2048 5632 128 1 "$sample"
+    if [[ $RUN_SHARED_EXPERT == 1 ]]; then
+      run_expert qwen shared swiglu 2048 5632 128 1 "$sample"
+    fi
   fi
   if model_enabled deepseek; then
     # Rank-blocked DeepSeek has two physical B16 blocks per semantic expert.
     run_expert deepseek regular swiglu 2048 1408 16 2 "$sample"
-    run_expert deepseek shared swiglu 2048 1408 128 1 "$sample"
+    if [[ $RUN_SHARED_EXPERT == 1 ]]; then
+      run_expert deepseek shared swiglu 2048 1408 128 1 "$sample"
+    fi
   fi
   if model_enabled gpt_style; then
     run_expert gpt_style regular gelu 768 3072 32 1 "$sample"
@@ -252,15 +305,22 @@ for sample in "${SAMPLES[@]}"; do
   fi
 done
 
-for model_spec in 'gpt_style 8 1 768' 'granite 32 8 1024'; do
-  read -r model experts top_k hidden_size <<< "$model_spec"
+for model_spec in \
+    'qwen 60 64 4 4 2048' \
+    'deepseek 64 64 6 8 2048' \
+    'gpt_style 8 8 1 1 768' \
+    'granite 32 32 8 8 1024'; do
+  read -r model experts routing_experts top_k routing_top_k hidden_size \
+    <<< "$model_spec"
   if ! model_enabled "$model"; then
     continue
   fi
   for sample in "${SAMPLES[@]}"; do
     run_frontend "$model" "$experts" "$top_k" "$hidden_size" "$sample"
-    run_routing "$model" comparison-reuse "$experts" "$top_k" "$sample"
-    run_routing "$model" ranking-independent "$experts" "$top_k" "$sample"
+    run_routing "$model" comparison-reuse "$routing_experts" "$routing_top_k" \
+      "$sample"
+    run_routing "$model" ranking-independent "$routing_experts" "$routing_top_k" \
+      "$sample"
     for component in dispatch combine; do
       run_sparse "$model" "$component" ccmm "$experts" "$top_k" \
         "$hidden_size" "$sample"
@@ -270,4 +330,8 @@ for model_spec in 'gpt_style 8 1 768' 'granite 32 8 1024'; do
   done
 done
 
-progress "FORMAL MAIN RESULT MISSING-POINT BENCHMARK COMPLETE"
+if ((FAILURES > 0)); then
+  progress "FORMAL MAIN RESULT BENCHMARK COMPLETE_WITH_FAILURES failures=$FAILURES"
+  exit 1
+fi
+progress "FORMAL MAIN RESULT BENCHMARK COMPLETE"

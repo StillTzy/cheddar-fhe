@@ -10,7 +10,8 @@ RUN_ROOT=${1%/}
 RAW_ROOT="$RUN_ROOT/raw/micro/dispatch_combine"
 COMMAND_LOG="$RUN_ROOT/commands.log"
 PROGRESS_LOG="$RUN_ROOT/metadata/benchmark-progress.log"
-PARAMETERS=parameters/bootparam_40_64bit.json
+BUILD_DIR=${BUILD_DIR:-build-moe32}
+PARAMETERS=${PARAMETERS:-parameters/bootparam_40.json}
 : "${EXPECTED_GPU_UUID:?Set EXPECTED_GPU_UUID to the physical GPU UUID}"
 
 mapfile -t visible_gpu_uuids < <(
@@ -104,8 +105,14 @@ run_sample() {
       printf '%s\n' 'UNSUPPORTED(runtime OOM on A800-SXM4-80GB)' > "$point_skip"
       progress "SKIP_POINT component=$component method=$method K=$top_k G=$group_size sample=$sample_id reason=OOM"
     else
-      mv "$partial" "${output%.log}.failed_interrupted"
-      progress "SKIP_FAILED component=$component method=$method K=$top_k G=$group_size sample=$sample_id reason=stale-partial"
+      local history_dir="$output_dir/attempt-history"
+      local interrupted
+      mkdir -p "$history_dir"
+      interrupted="$history_dir/sample_${sample_id}.log.interrupted_$(date -u +%Y%m%dT%H%M%SZ)"
+      mv "$partial" "$interrupted"
+      progress "RETRY component=$component method=$method K=$top_k G=$group_size sample=$sample_id archived=$interrupted"
+      run_sample "$component" "$method" "$top_k" "$group_size" \
+        "$sample_id" "$@"
     fi
     return
   fi
@@ -148,9 +155,9 @@ run_sample() {
 E=64
 D=2048
 ALPHA=2
-SAMPLES=(01 02)
+SAMPLES=(01)
 
-progress "FORMAL DISPATCH_COMBINE BENCHMARK BEGIN gpu_uuid=$EXPECTED_GPU_UUID E=$E D=$D alpha=$ALPHA methods=ccmm,rotacc,naive samples=2"
+progress "FORMAL DISPATCH_COMBINE BENCHMARK BEGIN gpu_uuid=$EXPECTED_GPU_UUID E=$E D=$D alpha=$ALPHA build_dir=$BUILD_DIR parameters=$PARAMETERS methods=ccmm,rotacc,naive samples=${#SAMPLES[@]}"
 
 for component in dispatch combine; do
   for method in ccmm rotacc naive; do
@@ -159,14 +166,14 @@ for component in dispatch combine; do
         for sample in "${SAMPLES[@]}"; do
           if [[ $component == dispatch ]]; then
             run_sample "$component" "$method" "$top_k" "$group_size" "$sample" \
-              ./build/example/moe/test_dispatch --method "$method" \
+              "$BUILD_DIR/example/moe/test_dispatch" --method "$method" \
               --parameters "$PARAMETERS" --sequence-length "$group_size" \
               --num-experts "$E" --top-k "$top_k" \
               --capacity-factor "$ALPHA" --hidden-size "$D" \
               --warmup 1 --runs 1
           else
             run_sample "$component" "$method" "$top_k" "$group_size" "$sample" \
-              ./build/example/moe/test_combine --method "$method" \
+              "$BUILD_DIR/example/moe/test_combine" --method "$method" \
               --parameters "$PARAMETERS" --sequence-length "$group_size" \
               --num-experts "$E" --top-k "$top_k" \
               --capacity-factor "$ALPHA" --hidden-size "$D" \

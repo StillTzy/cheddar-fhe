@@ -10,12 +10,13 @@ RUN_ROOT=${1%/}
 RAW_ROOT="$RUN_ROOT/raw/sensitivity"
 COMMAND_LOG="$RUN_ROOT/commands.log"
 PROGRESS_LOG="$RUN_ROOT/metadata/benchmark-progress.log"
-PARAMETERS=parameters/bootparam_40_64bit.json
+BUILD_DIR=${BUILD_DIR:-build-moe32}
+PARAMETERS=${PARAMETERS:-parameters/bootparam_40.json}
 : "${EXPECTED_GPU_UUID:?Set EXPECTED_GPU_UUID to the physical GPU UUID}"
 
-ROUTING_SOURCE_ROOT=${ROUTING_SOURCE_ROOT:-/workspace/experiment-results/usenix27/20260806T123816Z_c7b2638dfce8_routing}
-DISPATCH_COMBINE_SOURCE_ROOT=${DISPATCH_COMBINE_SOURCE_ROOT:-/workspace/experiment-results/usenix27/20260807T091929Z_dispatch_combine_c7b2638dfce8}
-MAIN_SOURCE_ROOT=${MAIN_SOURCE_ROOT:-/workspace/experiment-results/usenix27/20260808T_main_dc1847a8d7c2}
+ROUTING_SOURCE_ROOT=${ROUTING_SOURCE_ROOT:-/workspace/experiment-results/round2/routing32_fused_20260811T180920Z}
+DISPATCH_COMBINE_SOURCE_ROOT=${DISPATCH_COMBINE_SOURCE_ROOT:-/workspace/experiment-results/round2/remaining32_20260812}
+MAIN_SOURCE_ROOT=${MAIN_SOURCE_ROOT:-/workspace/experiment-results/round2/main32_f36a00d/gpu4_qwen}
 
 mapfile -t visible_gpu_uuids < <(
   nvidia-smi --query-gpu=uuid --format=csv,noheader,nounits
@@ -39,9 +40,11 @@ fi
 mkdir -p "$RAW_ROOT" "$RUN_ROOT/metadata" "$RUN_ROOT/summary" \
   "$RUN_ROOT/derived"
 
-if [[ ! -f "$RUN_ROOT/metadata/cheddar_commit.txt" ]]; then
-  git rev-parse HEAD > "$RUN_ROOT/metadata/cheddar_commit.txt"
-  git status --short > "$RUN_ROOT/metadata/cheddar_status.txt"
+if [[ ! -s "$RUN_ROOT/metadata/cheddar_commit.txt" ]]; then
+  git -c safe.directory="$PWD" rev-parse HEAD \
+    > "$RUN_ROOT/metadata/cheddar_commit.txt"
+  git -c safe.directory="$PWD" status --short \
+    > "$RUN_ROOT/metadata/cheddar_status.txt"
   sha256sum "$PARAMETERS" > "$RUN_ROOT/metadata/parameter.sha256"
   nvidia-smi -q > "$RUN_ROOT/metadata/nvidia-smi-q-before.txt"
   {
@@ -71,7 +74,8 @@ validate_sample() {
       ;;
     routing:comparison-reuse)
       grep -q '^\[Benchmark\] measured 1/1 = ' "$output" &&
-        grep -q '^\[Verification\] accuracy=' "$output"
+        grep -q '^\[Verification\] accuracy=.*(100.00%), false_positive=0, false_negative=0$' \
+          "$output"
       ;;
     routing:ranking-independent)
       grep -q '^\[Benchmark\] ranking-independent routing seconds=' "$output" &&
@@ -217,7 +221,7 @@ run_frontend() {
   local experts=$1
   local target="$RAW_ROOT/frontend/E${experts}/softmax"
   run_sample frontend softmax "$target" \
-    ./build/example/moe/test_softmax \
+    "$BUILD_DIR/example/moe/test_softmax" \
     --parameters "$PARAMETERS" --skip-routing --input-dim 2048 \
     --num-experts "$experts" --sequence-length 128 --top-k 4 \
     --capacity-factor 2
@@ -228,13 +232,13 @@ run_routing() {
   local target="$RAW_ROOT/routing/E${experts}_K${top_k}/$method"
   if [[ $method == comparison-reuse ]]; then
     run_sample routing "$method" "$target" \
-      ./build/example/moe/test_routing \
+      "$BUILD_DIR/example/moe/test_routing" \
       --parameters "$PARAMETERS" --sequence-length 128 \
       --num-experts "$experts" --top-k "$top_k" --capacity-factor 2 \
       --warmup-runs 1 --runs 1 --separated-scores
   else
     run_sample routing "$method" "$target" \
-      ./build/example/moe/test_routing_ranking_independent \
+      "$BUILD_DIR/example/moe/test_routing_ranking_independent" \
       --parameter "$PARAMETERS" --sequence-length 128 \
       --num-experts "$experts" --top-k "$top_k" --capacity-factor 2 \
       --separated-scores
@@ -245,7 +249,7 @@ run_sparse() {
   local experts=$1 top_k=$2 component=$3 method=$4
   local target="$RAW_ROOT/$component/E${experts}_K${top_k}/$method"
   run_sample "$component" "$method" "$target" \
-    ./build/example/moe/test_"$component" --method "$method" \
+    "$BUILD_DIR/example/moe/test_$component" --method "$method" \
     --parameters "$PARAMETERS" --sequence-length 128 \
     --num-experts "$experts" --top-k "$top_k" --capacity-factor 2 \
     --hidden-size 2048 --warmup 1 --runs 1
@@ -298,12 +302,12 @@ run_expert() {
   run_sample expert regular "$target" \
     run_expert_with_multiplier "$logical_batch" "$physical_batch" \
     "$core_multiplier" \
-    ./build/example/moe/test_expert --parameters "$PARAMETERS" \
+    "$BUILD_DIR/example/moe/test_expert" --parameters "$PARAMETERS" \
     --activation swiglu --input-dim 2048 --hidden-dim 1408 \
     --output-dim 2048 --batch-size "$physical_batch"
 }
 
-progress "FORMAL SENSITIVITY BENCHMARK BEGIN gpu_uuid=$EXPECTED_GPU_UUID samples=1 methods=comparison-reuse+ccmm,ranking-independent+naive"
+progress "FORMAL SENSITIVITY BENCHMARK BEGIN gpu_uuid=$EXPECTED_GPU_UUID build_dir=$BUILD_DIR parameters=$PARAMETERS samples=1 methods=comparison-reuse+ccmm,ranking-independent+naive"
 
 # Gate+Softmax depends on E, G, and D but not K. Reuse exact E=8,16,64
 # frontend logs from the routing microbenchmark.
