@@ -1,0 +1,94 @@
+{
+  "generated_by": "example/moe/routing/search/analyze_router_value_gaps.py",
+  "result_note": "Full analyzer output is regenerated from the ignored trace; this committed summary preserves all minima and provenance.",
+  "provenance": {
+    "checkpoint_revision": "1a758c50ecb6350748b9ce0a99d2352fd9fc11c9",
+    "extraction_dtype": "float32 after bf16 model gate matmul",
+    "group_counts": {
+      "calibration": 822,
+      "test": 215,
+      "validation": 200
+    },
+    "group_size": 128,
+    "incomplete_group_policy": "discarded",
+    "model_name": "Qwen/Qwen1.5-MoE-A2.7B",
+    "num_experts": 60,
+    "num_layers": 24,
+    "sample_count": 3072,
+    "schema_version": 1,
+    "score_stage": "post_softmax_all_experts",
+    "softmax_dtype": "float32",
+    "top_k": 4,
+    "trace_sha256": "0015d6d013a5d79ef6403364d66be267d8ea72cbda0de724bf3f50dd16a79ce5"
+  },
+  "stages": {
+    "logits_pre_softmax": {
+      "all_expert_adjacent": {
+        "comparison_count": 224203776,
+        "minimum_including_ties": 0.0,
+        "minimum_strictly_positive": 0.0009765625,
+        "tie_count": 51651452
+      },
+      "topk_selected_adjacent": {
+        "comparison_count": 11400192,
+        "minimum_including_ties": 0.0,
+        "minimum_strictly_positive": 0.0009765625,
+        "tie_count": 277017
+      },
+      "topk_selected_span": {
+        "comparison_count": 3800064,
+        "minimum_including_ties": 0.0,
+        "minimum_strictly_positive": 0.015625,
+        "tie_count": 709
+      },
+      "topk_selection_boundary": {
+        "comparison_count": 3800064,
+        "minimum_including_ties": 0.0,
+        "minimum_strictly_positive": 0.0078125,
+        "tie_count": 199069
+      }
+    },
+    "scores_post_softmax": {
+      "all_expert_adjacent": {
+        "comparison_count": 224203776,
+        "minimum_including_ties": 0.0,
+        "minimum_strictly_positive": 1.2505533959483728e-06,
+        "tie_count": 51651452
+      },
+      "topk_selected_adjacent": {
+        "comparison_count": 11400192,
+        "minimum_including_ties": 0.0,
+        "minimum_strictly_positive": 0.00013209786266088486,
+        "tie_count": 277017
+      },
+      "topk_selected_span": {
+        "comparison_count": 3800064,
+        "minimum_including_ties": 0.0,
+        "minimum_strictly_positive": 0.00033598579466342926,
+        "tie_count": 709
+      },
+      "topk_selection_boundary": {
+        "comparison_count": 3800064,
+        "minimum_including_ties": 0.0,
+        "minimum_strictly_positive": 0.00012820400297641754,
+        "minimum_strictly_positive_context": {
+          "dataset": "winogrande",
+          "gap": 0.00012820400297641754,
+          "group_index": 706,
+          "group_token_index": 0,
+          "layer": 18,
+          "lower_expert": 31,
+          "lower_value": 0.008141146041452885,
+          "sample_id": "winogrande-3f8ac1abce3ee854a894",
+          "sample_ordinal": 2404,
+          "split": "calibration",
+          "token_position": 15,
+          "upper_expert": 9,
+          "upper_value": 0.008269350044429302
+        },
+        "tie_count": 199069
+      }
+    }
+  },
+  "valid_token_layer_rows": 3800064
+}

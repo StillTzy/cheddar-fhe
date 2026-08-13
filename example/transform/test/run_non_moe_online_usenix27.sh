@@ -7,10 +7,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 cd "$ROOT_DIR"
 
-EXPECTED_PARAMETER_SHA256="1b9f9b635e82eb4e67344a22fe466b7f9a6764075a3e9ca2ff1e053e3a3678dd"
+EXPECTED_PARAMETER_SHA256="a54027c59166d3e28c02fd619d9e7eea4fc2b14524b32c789aee60b114686e2e"
 EXPECTED_GPU_UUID="${EXPECTED_GPU_UUID:-GPU-9fbfd9af-03a4-2a2c-f843-d3ec9292d3d5}"
-PARAMETER_PATH="${PARAMETER_PATH:-$ROOT_DIR/parameters/bootparam_40_64bit.json}"
-BUILD_DIR="${BUILD_DIR:-$ROOT_DIR/build-transformer}"
+PARAMETER_PATH="${PARAMETER_PATH:-$ROOT_DIR/parameters/bootparam_40.json}"
+BUILD_DIR="${BUILD_DIR:-$ROOT_DIR/build-transformer32}"
 BUILD_JOBS="${BUILD_JOBS:-2}"
 WARMUP_RUNS="${WARMUP_RUNS:-1}"
 MEASURED_RUNS="${MEASURED_RUNS:-1}"
@@ -41,7 +41,7 @@ if (( ${#visible_gpu_uuids[@]} != 1 )); then
   exit 2
 fi
 if [[ "${visible_gpu_uuids[0]}" != "$EXPECTED_GPU_UUID" ]]; then
-  echo "Visible GPU is ${visible_gpu_uuids[0]}, expected physical GPU 7 ($EXPECTED_GPU_UUID)" >&2
+  echo "Visible GPU is ${visible_gpu_uuids[0]}, expected $EXPECTED_GPU_UUID" >&2
   exit 2
 fi
 
@@ -82,6 +82,7 @@ else
     echo "WARMUP_RUNS=$WARMUP_RUNS"
     echo "MEASURED_RUNS=$MEASURED_RUNS"
     echo "BUILD_JOBS=$BUILD_JOBS"
+    echo "TRANSFORM_WORD_BITS=32"
     nvidia-smi --query-gpu=name,driver_version,memory.total \
       --format=csv,noheader,nounits | sed 's/^/GPU_INFO=/'
   } > "$METADATA_FILE"
@@ -104,6 +105,18 @@ ensure_gpu_idle() {
 }
 
 ensure_gpu_idle
+configure_command=(
+  cmake -S "$ROOT_DIR" -B "$BUILD_DIR"
+  -DCMAKE_BUILD_TYPE=Release
+  -DCMAKE_CUDA_ARCHITECTURES=80
+  -DENABLE_EXTENSION=ON
+  -DBUILD_UNITTEST=OFF
+  -DBUILD_MOE_EXAMPLE=OFF
+  -DBUILD_TRANSFORM_EXAMPLE=ON
+  -DTRANSFORM_WORD_BITS=32
+)
+log_command "${configure_command[@]}"
+"${configure_command[@]}"
 build_command=(
   cmake --build "$BUILD_DIR" --parallel "$BUILD_JOBS" --target
   test_rmsnorm test_pcmm test_rope test_ccmm test_softmax
@@ -415,7 +428,8 @@ REPORT="$RUN_DIR/report.md"
   echo
   echo "- Run ID: \`$(basename "$RUN_DIR")\`"
   echo "- GPU UUID: \`$EXPECTED_GPU_UUID\`"
-  echo "- Parameters: \`bootparam_40_64bit.json\` (SHA256 \`$parameter_sha256\`)"
+  echo "- RNS word width: \`32-bit\` (\`TRANSFORM_WORD_BITS=32\`)"
+  echo "- Parameters: \`bootparam_40.json\` (SHA256 \`$parameter_sha256\`)"
   echo "- Sampling: warmup $WARMUP_RUNS excluded, measured runs $MEASURED_RUNS"
   echo "- Scope: Evaluate only; prepare, compile, encode, key generation, H2D, encryption, and decryption excluded"
   echo "- Online bootstraps, level-down operations, residual adds, and d_head=64 stitch adds included"

@@ -2,6 +2,8 @@
 build/
 build-transformer/
 build-moe32/
+build-transformer32/
+build-transformer64/
 dist-prepared/
 backup/
 .vscode/

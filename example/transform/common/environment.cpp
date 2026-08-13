@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -13,22 +15,63 @@
 namespace cheddar::transform {
 namespace {
 
-void ValidateMoeCryptoConfig(const nlohmann::json& config) {
-  if (config.at("log_degree").get<int>() != 16 ||
-      config.at("log_default_scale").get<int>() != 40 ||
-      config.at("default_encryption_level").get<int>() != 13 ||
-      config.at("num_cts_levels").get<int>() != 4 ||
-      config.at("num_stc_levels").get<int>() != 3 ||
-      config.at("dense_hamming_weight").get<int>() != 32768 ||
-      config.at("sparse_hamming_weight").get<int>() != 32 ||
-      config.at("main_primes").size() != 26 ||
-      config.at("auxiliary_primes").size() != 7 ||
-      !config.value("terminal_primes", std::vector<Word>{}).empty() ||
-      config.value("additional_base", std::pair<int, int>{0, 0}) !=
-          std::pair<int, int>{0, 0}) {
+std::size_t PqModulusBits(const nlohmann::json& config) {
+  long double bits = 0.0L;
+  for (const char* name : {"main_primes", "terminal_primes",
+                           "auxiliary_primes"}) {
+    for (const Word prime : config.value(name, std::vector<Word>{})) {
+      bits += std::log2(static_cast<long double>(prime));
+    }
+  }
+  return static_cast<std::size_t>(std::ceil(bits));
+}
+
+void ValidateTransformerCryptoConfig(const nlohmann::json& config) {
+  const bool common =
+      config.at("log_degree").get<int>() == 16 &&
+      config.at("log_default_scale").get<int>() == 40 &&
+      config.at("num_cts_levels").get<int>() == 4 &&
+      config.at("num_stc_levels").get<int>() == 3 &&
+      config.at("dense_hamming_weight").get<int>() == 32768 &&
+      config.at("sparse_hamming_weight").get<int>() == 32 &&
+      config.value("additional_base", std::pair<int, int>{0, 0}) ==
+          std::pair<int, int>{0, 0};
+  bool word_specific = false;
+  if constexpr (std::is_same_v<Word, std::uint32_t>) {
+    const std::vector<std::pair<int, int>> expected_levels = {
+        {0, 2},  {3, 0},  {1, 4},  {4, 2},  {7, 0},  {5, 4},  {8, 2},
+        {11, 0}, {9, 4},  {12, 2}, {15, 0}, {13, 4}, {16, 2}, {19, 0},
+        {17, 4}, {20, 2}, {23, 0}, {25, 0}, {27, 0}, {29, 0}, {31, 0},
+        {33, 0}, {35, 0}, {37, 0}, {39, 0}, {41, 0}, {43, 0}, {43, 2},
+        {43, 4}};
+    const std::vector<Word> expected_terminal = {
+        30539777u, 37224449u, 33292289u, 32899073u};
+    word_specific =
+        config.at("default_encryption_level").get<int>() == 16 &&
+        config.at("level_config")
+                .get<std::vector<std::pair<int, int>>>() == expected_levels &&
+        config.at("main_primes").size() == 43 &&
+        config.at("auxiliary_primes").size() == 12 &&
+        config.value("terminal_primes", std::vector<Word>{}) ==
+            expected_terminal;
+  } else {
+    std::vector<std::pair<int, int>> expected_levels;
+    for (int level = 1; level <= 26; ++level) {
+      expected_levels.emplace_back(level, 0);
+    }
+    word_specific =
+        config.at("default_encryption_level").get<int>() == 13 &&
+        config.at("level_config")
+                .get<std::vector<std::pair<int, int>>>() == expected_levels &&
+        config.at("main_primes").size() == 26 &&
+        config.at("auxiliary_primes").size() == 7 &&
+        config.value("terminal_primes", std::vector<Word>{}).empty();
+  }
+  const std::size_t pq_bits = PqModulusBits(config);
+  if (!common || !word_specific || pq_bits >= 1749) {
     throw std::invalid_argument(
-        "Transformer encrypted tests require the exact MoE 40-bit parameter "
-        "profile");
+        "Transformer parameters do not match the exact safe " +
+        std::to_string(kTransformerWordBits) + "-bit 40-scale profile");
   }
 }
 
@@ -48,7 +91,8 @@ Environment LoadMoeEnvironment(const std::string& parameter_path) {
     throw std::runtime_error("cannot open MoE parameters: " + parameter_path);
   }
   const nlohmann::json config = nlohmann::json::parse(stream);
-  ValidateMoeCryptoConfig(config);
+  ValidateTransformerCryptoConfig(config);
+  const std::size_t pq_bits = PqModulusBits(config);
   auto parameters = std::make_unique<Parameter<Word>>(
       config.at("log_degree"),
       std::ldexp(1.0, config.at("log_default_scale").get<int>()),
@@ -68,7 +112,7 @@ Environment LoadMoeEnvironment(const std::string& parameter_path) {
   const std::size_t slots =
       std::size_t{1} << (config.at("log_degree").get<int>() - 1);
   return {std::move(parameters), std::move(context), std::move(interface),
-          slots};
+          slots, pq_bits};
 }
 
 TransformerLayout PadLayoutToCryptoSlots(const TransformerLayout& logical,

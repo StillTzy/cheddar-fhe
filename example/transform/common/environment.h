@@ -16,6 +16,7 @@ struct Environment {
   std::shared_ptr<BootContext<Word>> context;
   std::unique_ptr<UserInterface<Word>> interface;
   std::size_t slots = 0;
+  std::size_t pq_modulus_bits = 0;
 };
 
 Environment LoadMoeEnvironment(const std::string& parameter_path);

@@ -23,6 +23,9 @@ target_link_libraries(transformer_common PUBLIC
   nlohmann_json::nlohmann_json
 )
 target_compile_options(transformer_common PRIVATE -Wall -O3)
+target_compile_definitions(transformer_common PUBLIC
+  CHEDDAR_TRANSFORM_WORD_BITS=${TRANSFORM_WORD_BITS}
+)
 
 add_executable(test_transformer_layout
   test/test_transformer_layout.cpp

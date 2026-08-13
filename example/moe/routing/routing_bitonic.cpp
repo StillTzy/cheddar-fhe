@@ -148,12 +148,17 @@ class BitonicRoutingEngine::Impl {
         static_cast<int>(config_.num_slots),
         BootVariant::kImaginaryRemoving);
     fresh_level_ = context_->boot_param_.GetEndLevel();
-    // Bitonic compare-exchange consumes a plaintext-mask level before the
-    // composite sign. Threshold recovery also needs the fresh-level pipeline.
-    for (int level : {8, 9}) {
-      if (level <= fresh_level_ && level > 0) {
-        sign_.Prepare(level, context_->param_.GetScale(level));
-      }
+    if (fresh_level_ < 2) {
+      throw std::invalid_argument(
+          "Bitonic routing requires at least two fresh levels");
+    }
+    // Network comparisons arrive one level below fresh after their direction
+    // mask. Threshold comparisons arrive at fresh. The normalization
+    // plaintext consumes one more level before the composite sign.
+    for (const int comparison_level : {fresh_level_ - 1, fresh_level_}) {
+      const int sign_input_level = comparison_level - 1;
+      sign_.Prepare(sign_input_level,
+                    context_->param_.GetScale(sign_input_level));
     }
 
     context_->AddRequiredRotations(rotation_requests_,
@@ -273,19 +278,19 @@ class BitonicRoutingEngine::Impl {
     return result;
   }
 
-  Ct CompareAndRefresh(const Ct& difference, const std::string& label) const {
+  Ct Compare(const Ct& difference, const std::string& label) const {
     const int level = Level(*context_, difference);
-    if (level != 9 && level != 10) {
+    const auto comparison_scale = comparison_scale_.find(level);
+    if (comparison_scale == comparison_scale_.end()) {
       throw std::invalid_argument("Bitonic comparison input level " +
                                   std::to_string(level) + " is unsupported");
     }
     Ct normalized = MultiplyPlainAndRescale(
-        difference, comparison_scale_.at(level));
+        difference, comparison_scale->second);
     Debug(label + ":normalized", normalized);
     Ct sign;
     sign_.Evaluate(sign, normalized, label);
     ops_.AddScalar(sign, half_constants_.at(Level(*context_, sign)));
-    Bootstrap(sign);
     return sign;
   }
 
@@ -335,11 +340,11 @@ class BitonicRoutingEngine::Impl {
         Debug(label + ":oriented:s" + std::to_string(stage) + ":p" +
                   std::to_string(part),
               oriented);
-        Ct keep_left = CompareAndRefresh(
+        Ct keep_left = Compare(
             oriented, label + ":compare:s" + std::to_string(stage) +
                            ":p" + std::to_string(part));
         ops_.Negate(keep_left);
-        ops_.AddScalar(keep_left, one_fresh_);
+        ops_.AddScalar(keep_left, comparison_one_);
         keep_left = MultiplyPlainAndRescale(keep_left, prepared.left_mask);
         Bootstrap(keep_left);
 
@@ -420,8 +425,9 @@ class BitonicRoutingEngine::Impl {
                          const std::string& label) const {
     Ct difference;
     context_->Sub(difference, selected, threshold);
-    Ct cumulative = CompareAndRefresh(difference, label + ":cumulative");
-    cumulative = MultiplyPlainAndRescale(cumulative, active_mask_);
+    Ct cumulative = Compare(difference, label + ":cumulative");
+    cumulative =
+        MultiplyPlainAndRescale(cumulative, cumulative_active_mask_);
     Bootstrap(cumulative);
     return cumulative;
   }
@@ -453,6 +459,21 @@ class BitonicRoutingEngine::Impl {
         context_->param_.GetScale(level);
     context_->encoder_.Encode(
         encoded, level, plaintext_scale, message);
+    return encoded;
+  }
+
+  Plaintext<Word> EncodeMultiplyPlain(
+      int level, double input_scale,
+      const std::vector<Complex>& message) const {
+    if (level <= 0 || !(input_scale > 0.0)) {
+      throw std::invalid_argument(
+          "Bitonic scaled plaintext multiplication parameters are invalid");
+    }
+    Plaintext<Word> encoded;
+    const double plaintext_scale =
+        context_->param_.GetRescalePrimeProd(level) *
+        context_->param_.GetScale(level - 1) / input_scale;
+    context_->encoder_.Encode(encoded, level, plaintext_scale, message);
     return encoded;
   }
 
@@ -488,7 +509,8 @@ class BitonicRoutingEngine::Impl {
                 BitonicPartSignMask(config_, logical_length, logical_blocks,
                                     block_stride, element_stride, stage, part)),
             EncodeMultiplyPlain(
-                fresh_level_,
+                comparison_output_level_,
+                context_->param_.GetScale(fresh_level_),
                 BitonicLeftMask(config_, logical_length, logical_blocks,
                                 block_stride, element_stride, stage, part)),
         });
@@ -498,25 +520,36 @@ class BitonicRoutingEngine::Impl {
   }
 
   void PreparePlaintexts() {
+    int sign_output_level = -1;
+    for (const int level : {fresh_level_ - 1, fresh_level_}) {
+      comparison_scale_[level] = EncodeMultiplyPlain(
+          level, ConstantMessage(config_.num_slots, kComparisonInputScale));
+      const int output_level = sign_.OutputLevel(level - 1);
+      if (sign_output_level >= 0 && output_level != sign_output_level) {
+        throw std::logic_error(
+            "Bitonic comparisons must share one sign output level");
+      }
+      sign_output_level = output_level;
+      if (half_constants_.count(output_level) == 0) {
+        half_constants_[output_level] =
+            EncodeAddScalar(output_level, 0.5);
+      }
+    }
+    comparison_output_level_ = sign_output_level;
+    comparison_one_ = EncodeAddScalar(comparison_output_level_, 1.0);
+
     stage1_network_ = PrepareNetworkPlaintexts(
         config_.num_experts, config_.sequence_length, 1,
         config_.sequence_length);
     stage2_network_ = PrepareNetworkPlaintexts(
         config_.sequence_length, config_.num_experts,
         config_.sequence_length, 1);
-    for (const int level : {9, 10}) {
-      if (level > fresh_level_) continue;
-      comparison_scale_[level] = EncodeMultiplyPlain(
-          level, ConstantMessage(config_.num_slots, kComparisonInputScale));
-      const int output_level = sign_.OutputLevel(level - 1);
-      if (half_constants_.count(output_level) == 0) {
-        half_constants_[output_level] =
-            EncodeAddScalar(output_level, 0.5);
-      }
-    }
     one_fresh_ = EncodeAddScalar(fresh_level_, 1.0);
     midpoint_half_ = EncodeMultiplyScalar(fresh_level_, 0.5);
     active_mask_ = EncodeMultiplyPlain(fresh_level_, ActiveMessage(config_));
+    cumulative_active_mask_ = EncodeMultiplyPlain(
+        comparison_output_level_, context_->param_.GetScale(fresh_level_),
+        ActiveMessage(config_));
 
     stage1_rank_masks_.reserve(config_.top_k + 1);
     for (std::size_t rank = 0;
@@ -661,13 +694,16 @@ class BitonicRoutingEngine::Impl {
   std::vector<NetworkPartPlain> stage2_network_;
   std::map<int, Plaintext<Word>> comparison_scale_;
   std::map<int, Constant<Word>> half_constants_;
+  Constant<Word> comparison_one_;
   Constant<Word> one_fresh_;
   Constant<Word> midpoint_half_;
   Plaintext<Word> active_mask_;
+  Plaintext<Word> cumulative_active_mask_;
   std::vector<Plaintext<Word>> stage1_rank_masks_;
   std::vector<Plaintext<Word>> stage2_rank_masks_;
   std::map<int, std::vector<Plaintext<Word>>> packed_cube_masks_;
   EvkRequest rotation_requests_;
+  int comparison_output_level_ = -1;
   int fresh_level_ = -1;
   bool prepared_ = false;
 };
