@@ -68,7 +68,7 @@ otherwise idle GPU (the container sees the selected host GPU as `cuda:0`):
 
 ```bash
 docker run --rm --gpus device=7 --ipc=host \
-  -v /data/home/ziyutang/fhe-dev-container/workspace:/workspace \
+  -v /path/to/workspace:/workspace \
   -w /workspace/cheddar-fhe \
   verlai/verl:app-verl0.6-transformers4.56.1-sglang0.5.2-mcore0.13.0-te2.2 \
   python example/moe/routing/search/extract_qwen_router_traces.py \
