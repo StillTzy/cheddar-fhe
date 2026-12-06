@@ -27,7 +27,7 @@ COMMAND_LOG="$RUN_ROOT/commands.log"
 PROGRESS_LOG="$RUN_ROOT/metadata/benchmark-progress.log"
 BUILD_DIR=${BUILD_DIR:-build-moe32}
 PARAMETERS=${PARAMETERS:-parameters/bootparam_40.json}
-MODELS=${MODELS:-qwen,deepseek,gpt_style,granite}
+MODELS=${MODELS:-qwen,deepseek,gpt_style,granite,qwen3}
 RUN_SHARED_EXPERT=${RUN_SHARED_EXPERT:-1}
 : "${EXPECTED_GPU_UUID:?Set EXPECTED_GPU_UUID to the physical GPU UUID}"
 
@@ -85,6 +85,10 @@ validate_sample() {
   local method=$2
   local output=$3
   local model=$4
+  if [[ $method == interleaved-jkls ]]; then
+    grep -Fxq '[Baseline] independent interleaved JKLS' "$output" || return 1
+    method=ccmm
+  fi
   case "$component:$method" in
     frontend:softmax)
       grep -q '^\[Result\] PASS$' "$output" &&
@@ -110,13 +114,9 @@ validate_sample() {
       grep -q '^\[Benchmark\] ccmm samples=' "$output" &&
         grep -q '^\[ccmm\] .* result=PASS$' "$output"
       ;;
-    dispatch:naive)
-      grep -q '^\[Benchmark\] naive samples=' "$output" &&
-        grep -q '^\[naive\] .* result=PASS$' "$output"
-      ;;
-    combine:ccmm|combine:naive)
-      grep -q "^\[Benchmark\] combine_${method} samples=" "$output" &&
-        grep -q "^\[Correctness\] ${method}_exact .* result=PASS$" "$output" &&
+    combine:ccmm)
+      grep -q '^\[Benchmark\] combine_ccmm samples=' "$output" &&
+        grep -q '^\[Correctness\] ccmm_exact .* result=PASS$' "$output" &&
         [[ $(grep -c '^\[Boundary\] .* result=PASS$' "$output" || true) -ge 2 ]]
       ;;
     expert:regular|expert:shared)
@@ -228,8 +228,9 @@ run_routing() {
 run_sparse() {
   local model=$1 component=$2 method=$3 experts=$4 top_k=$5 hidden_size=$6
   local sample=$7
+  shift 7
   run_sample "$model" "$component" "$method" "$sample" \
-    "$BUILD_DIR/example/moe/test_$component" --method "$method" \
+    "$BUILD_DIR/example/moe/test_$component" --method ccmm "$@" \
     --parameters "$PARAMETERS" --sequence-length 128 \
     --num-experts "$experts" --top-k "$top_k" --capacity-factor 2 \
     --hidden-size "$hidden_size" --warmup 1 --runs 1
@@ -281,7 +282,7 @@ run_expert() {
 SAMPLES=(01)
 FAILURES=0
 
-progress "FORMAL MAIN RESULT BENCHMARK BEGIN mode=$RUN_MODE gpu_uuid=$EXPECTED_GPU_UUID samples=${#SAMPLES[@]} models=$MODELS build_dir=$BUILD_DIR parameters=$PARAMETERS methods=comparison-reuse+ccmm,ranking-independent+naive"
+progress "FORMAL MAIN RESULT BENCHMARK BEGIN mode=$RUN_MODE gpu_uuid=$EXPECTED_GPU_UUID samples=${#SAMPLES[@]} models=$MODELS build_dir=$BUILD_DIR parameters=$PARAMETERS methods=comparison-reuse+ccmm,ranking-independent+interleaved-jkls"
 
 for sample in "${SAMPLES[@]}"; do
   if model_enabled qwen; then
@@ -303,13 +304,17 @@ for sample in "${SAMPLES[@]}"; do
   if model_enabled granite; then
     run_expert granite regular swiglu 1024 512 64 1 "$sample"
   fi
+  if model_enabled qwen3; then
+    run_expert qwen3 regular swiglu 2048 768 16 1 "$sample"
+  fi
 done
 
 for model_spec in \
     'qwen 60 64 4 4 2048' \
     'deepseek 64 64 6 8 2048' \
     'gpt_style 8 8 1 1 768' \
-    'granite 32 32 8 8 1024'; do
+    'granite 32 32 8 8 1024' \
+    'qwen3 128 128 8 8 2048'; do
   read -r model experts routing_experts top_k routing_top_k hidden_size \
     <<< "$model_spec"
   if ! model_enabled "$model"; then
@@ -324,8 +329,8 @@ for model_spec in \
     for component in dispatch combine; do
       run_sparse "$model" "$component" ccmm "$experts" "$top_k" \
         "$hidden_size" "$sample"
-      run_sparse "$model" "$component" naive "$experts" "$top_k" \
-        "$hidden_size" "$sample"
+      run_sparse "$model" "$component" interleaved-jkls "$experts" "$top_k" \
+        "$hidden_size" "$sample" --independent-jkls
     done
   done
 done

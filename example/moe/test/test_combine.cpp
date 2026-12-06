@@ -285,7 +285,7 @@ void MergeRequests(cheddar::EvkRequest& destination,
 }
 
 void PrintFlow(const std::string& method, const Config& config,
-               int input_level, int output_level) {
+               int input_level, int output_level, bool independent_jkls = false) {
   if (method == "rotacc") {
     const std::size_t rows = config.num_c_blocks * config.block_size *
                              config.num_experts * config.num_r_blocks;
@@ -350,14 +350,22 @@ void PrintFlow(const std::string& method, const Config& config,
     const std::size_t products = score_preparations * dimension_group_units;
     const std::size_t output_adapters =
         config.num_c_blocks * config.num_output_cts;
-    std::cout << "[Flow] ccmm score_sigma_shared="
-              << config.num_mask_cts * config.num_r_blocks
-              << " score_extract_broadcast=" << score_preparations
-              << " lhs_operands=" << score_preparations
-              << " expert_fused_adapter=" << expert_adapters
-              << " rhs_operands=" << expert_adapters
+    const std::size_t sigma_calls =
+        independent_jkls ? products : config.num_mask_cts * config.num_r_blocks;
+    const std::size_t lhs_calls = independent_jkls ? products : score_preparations;
+    const std::size_t rhs_calls = independent_jkls ? products : expert_adapters;
+    const std::size_t output_calls = independent_jkls
+        ? output_adapters * config.num_experts * config.num_r_blocks
+        : output_adapters;
+    std::cout << (independent_jkls ? "[Flow] ccmm score_sigma_calls="
+                                   : "[Flow] ccmm score_sigma_shared=")
+              << sigma_calls
+              << " score_extract_broadcast=" << lhs_calls
+              << " lhs_operands=" << lhs_calls
+              << " expert_fused_adapter=" << rhs_calls
+              << " rhs_operands=" << rhs_calls
               << " jiang_evaluate=" << products
-              << " output_adapter=" << output_adapters << std::endl;
+              << " output_adapter=" << output_calls << std::endl;
     std::cout << "[LevelPlan] ccmm scored=L" << input_level
               << " score_sigma_unscaled=L" << input_level
               << " score_extract_rescale=L" << input_level - 1
@@ -1145,6 +1153,7 @@ struct Options {
   bool stress_input = false;
   bool retain_routing_key_residency = false;
   bool profile_ccmm = false;
+  bool independent_jkls = false;
   bool expert_layout_explicit = false;
   int exact_score_level = 4;
   std::size_t warmup = 1;
@@ -1170,6 +1179,7 @@ Options Parse(int argc, char** argv) {
     else if (argument == "--retain-routing-key-residency")
       options.retain_routing_key_residency = true;
     else if (argument == "--profile-ccmm") options.profile_ccmm = true;
+    else if (argument == "--independent-jkls") options.independent_jkls = true;
     else if (argument == "--expert-layout") {
       options.config.expert_layout_policy =
           cheddar::moe::ParseSparseExpertLayoutPolicy(next(index));
@@ -1203,6 +1213,9 @@ Options Parse(int argc, char** argv) {
   }
   if (options.runs == 0 || options.routing_runs == 0) {
     throw std::invalid_argument("--runs and --routing-runs must be positive");
+  }
+  if (options.independent_jkls && options.method != "ccmm") {
+    throw std::invalid_argument("--independent-jkls requires --method ccmm");
   }
   if (options.exact_score_level < 3) {
     throw std::invalid_argument("--exact-score-level must be at least 3");
@@ -1302,7 +1315,7 @@ int main(int argc, char** argv) {
                          config.expert_layout.policy)
                   << " rank_block=0 dimension_group=0 diagonals="
                   << diagonals << std::endl;
-        PrintFlow("ccmm", config, 4, 0);
+        PrintFlow("ccmm", config, 4, 0, options.independent_jkls);
       }
       std::cout << "combine plaintext layout check: PASS" << std::endl;
       return 0;
@@ -1502,14 +1515,17 @@ int main(int argc, char** argv) {
     }
 
     if (enabled("ccmm")) {
+      if (options.independent_jkls) {
+        std::cout << "[Baseline] independent interleaved JKLS" << std::endl;
+      }
       cheddar::moe::CCMMCombine combine(
           env.context, *env.interface, config,
           debug ? debug->Handler() : cheddar::moe::CombineDebugHandler{},
-          options.profile_ccmm);
+          options.profile_ccmm, options.independent_jkls);
       combine.Prepare(scored_masks);
       PrintRequests("combine_ccmm", combine.RotationRequests());
       PrintFlow("ccmm", config, combine.InputScoreLevel(),
-                combine.OutputLevel());
+                combine.OutputLevel(), options.independent_jkls);
       MergeRequests(combine_union, combine.RotationRequests());
       auto experts = EncryptSparseExperts(
           env, config, sparse_values, combine.ExpertInputLevel());

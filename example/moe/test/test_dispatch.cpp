@@ -904,6 +904,7 @@ struct Options {
   bool integrated = false;
   bool check_layout = false;
   bool profile_stages = false;
+  bool independent_jkls = false;
   bool expert_layout_explicit = false;
   std::string parameters =
       std::string(MOE_PARAMETER_DIR) + "/" +
@@ -930,6 +931,8 @@ Options Parse(int argc, char** argv) {
       options.check_layout = true;
     else if (arg == "--profile-stages")
       options.profile_stages = true;
+    else if (arg == "--independent-jkls")
+      options.independent_jkls = true;
     else if (arg == "--expert-layout") {
       options.config.expert_layout_policy =
           cheddar::moe::ParseSparseExpertLayoutPolicy(next());
@@ -963,6 +966,9 @@ Options Parse(int argc, char** argv) {
   }
   if (options.runs == 0) {
     throw std::invalid_argument("--runs must be positive");
+  }
+  if (options.independent_jkls && options.method != "ccmm") {
+    throw std::invalid_argument("--independent-jkls requires --method ccmm");
   }
   if (!options.expert_layout_explicit) {
     options.config.expert_layout_policy =
@@ -1154,9 +1160,13 @@ int main(int argc, char** argv) {
       all_passed &= PrintStats("naive", stats, output.size());
     }
     if (method_enabled("ccmm")) {
+      if (options.independent_jkls) {
+        std::cout << "[Baseline] independent interleaved JKLS" << std::endl;
+      }
       cheddar::moe::CCMMDispatch dispatch(env.context, *env.interface,
                                           options.config, debug_handler,
-                                          options.profile_stages);
+                                          options.profile_stages,
+                                          options.independent_jkls);
       dispatch.Prepare(rank_masks);
       auto token = EncryptMessages(
           env, cheddar::moe::PackInterleavedTokens(options.config, embeddings),

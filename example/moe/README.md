@@ -38,6 +38,48 @@ The implementation is organized by responsibility:
   and Expert log analysis.
 - `test/`: all standalone MoE correctness and experiment entry points.
 
+## Plaintext correctness verification
+
+From the repository root, run the simulator with Python 3.10 or later.
+It uses only the Python standard library and runs on the CPU.
+
+```bash
+python3 example/moe/test/verify_plaintext.py
+```
+
+The simulator runs comparison-reuse ExpertRanking, ET-to-GT repacking, and
+GroupRanking. It checks the exact Top-K selections, expert-local Top-U
+positions, and every slot of the packed one-hot and weighted masks against an
+independent stable-sort reference. It then checks the shared JKLS operand
+schedule for Dispatch and Combine around a SwiGLU FFN. The reference gathers
+and scatters by assignment directly. Cases cover multiple ciphertext blocks,
+padding, overflow, unused expert slots, and exact ties. The simulator breaks
+ties in favor of the smaller token or expert index.
+
+Use `--seed` and `--random-cases` for more cases. The simulator checks the ideal
+plaintext protocol using floating-point arithmetic. The encrypted examples
+below provide the CKKS numerical checks.
+
+## Main-result benchmarks
+
+Configure the 32-bit build in `build-moe32` as shown below. Build the targets
+and run the MoE component benchmarks from the repository root with one idle
+GPU visible to `nvidia-smi`.
+
+```bash
+cmake --build build-moe32 --target test_expert test_softmax test_routing \
+  test_routing_ranking_independent test_dispatch test_combine
+EXPECTED_GPU_UUID="$(nvidia-smi --query-gpu=uuid --format=csv,noheader,nounits)" \
+  bash example/moe/test/run_main_result_usenix27.sh --mode full ./results/main-run
+```
+
+Set `MODELS=qwen3` to run only Qwen3, or set `BUILD_DIR=build` if that is
+where you compiled the targets. The runner writes raw logs under
+`./results/main-run/raw/main/` and stores FHE-MoE⁻ Dispatch and Combine timings
+under `interleaved-jkls/`. Use `--mode fill` to resume an existing run.
+
+## Encrypted examples
+
 The main executables are:
 
 ```text

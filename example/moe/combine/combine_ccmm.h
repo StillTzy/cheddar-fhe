@@ -19,7 +19,7 @@ class CCMMCombine {
   CCMMCombine(std::shared_ptr<BootContext<Word>> context,
               UserInterface<Word>& interface, CombineConfig config,
               CombineDebugHandler debug_handler = {},
-              bool profile_stages = false);
+              bool profile_stages = false, bool independent_jkls = false);
   ~CCMMCombine();
 
   CCMMCombine(const CCMMCombine&) = delete;

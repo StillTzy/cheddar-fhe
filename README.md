@@ -45,6 +45,11 @@ Useful CMake options are:
 
 ## Run
 
+For a CPU-only check of the paper's plaintext protocol, run
+`python3 example/moe/test/verify_plaintext.py`. The
+[MoE README](example/moe/README.md#plaintext-correctness-verification) describes
+the cases and reference checks.
+
 The main MoE executables are:
 
 ```text

@@ -17,7 +17,7 @@ class CCMMDispatch {
   CCMMDispatch(std::shared_ptr<BootContext<Word>> context,
                UserInterface<Word>& interface, DispatchConfig config,
                DispatchDebugHandler debug_handler = {},
-               bool profile_stages = false);
+               bool profile_stages = false, bool independent_jkls = false);
   ~CCMMDispatch();
 
   CCMMDispatch(const CCMMDispatch&) = delete;
