@@ -59,6 +59,23 @@ StripedMatrix BuildStage1Diff(const NaiveBlockedRoutingConfig& config) {
   return builder.Finish();
 }
 
+StripedMatrix BuildStage1Transpose(const NaiveBlockedRoutingConfig& config) {
+  MatrixBuilder builder(static_cast<int>(config.num_slots));
+  const std::size_t experts = config.num_experts;
+  const std::size_t tokens = config.stage1_tokens_per_ct;
+  for (std::size_t expert = 0; expert < experts; ++expert) {
+    for (std::size_t competitor = 0; competitor < experts; ++competitor) {
+      for (std::size_t token = 0; token < tokens; ++token) {
+        builder.Add(
+            static_cast<int>((expert * experts + competitor) * tokens + token),
+            static_cast<int>((competitor * experts + expert) * tokens + token),
+            1.0);
+      }
+    }
+  }
+  return builder.Finish();
+}
+
 StripedMatrix BuildStage1Sum(const NaiveBlockedRoutingConfig& config) {
   MatrixBuilder builder(static_cast<int>(config.num_slots));
   const std::size_t experts = config.num_experts;
@@ -147,8 +164,18 @@ class NaiveBlockedRoutingEngine::Impl {
     indicator_sign_.Prepare(fresh_level_ - 1, fresh_scale_);
     topk_sign_.Prepare(fresh_level_ - 2, fresh_scale_);
 
+    // Build pairwise differences from replicated scores and their transpose
+    // for large expert counts to reduce transform preparation memory.
+    use_factored_stage1_ = config_.num_experts >= 128;
     stage1_diff_ = std::make_unique<PreparedTransform>(
-        context_, BuildStage1Diff(config_), fresh_level_);
+        context_, use_factored_stage1_ ? BuildStage1Transpose(config_)
+                                       : BuildStage1Diff(config_),
+        fresh_level_);
+    if (use_factored_stage1_) {
+      ops_.AddReplicationRotations(rotation_requests_, config_.num_slots,
+                                   config_.num_experts,
+                                   config_.stage1_tokens_per_ct, fresh_level_);
+    }
     stage1_sum_ = std::make_unique<PreparedTransform>(
         context_, BuildStage1Sum(config_),
         stage1_sign_.OutputLevel(pairwise_input_level));
@@ -247,8 +274,21 @@ class NaiveBlockedRoutingEngine::Impl {
 
     for (std::size_t index = 0; index < input.size(); ++index) {
       Ct differences;
-      stage1_diff_->Evaluate(context_, differences, input[index],
-                             interface_.GetEvkMap());
+      if (use_factored_stage1_) {
+        Ct replicated;
+        context_->Copy(replicated, input[index]);
+        const std::size_t tokens = config_.stage1_tokens_per_ct;
+        ops_.Replicate(replicated, config_.num_slots, tokens,
+                       config_.num_experts * tokens);
+        Ct transposed;
+        stage1_diff_->Evaluate(context_, transposed, replicated,
+                               interface_.GetEvkMap());
+        ops_.LevelDownInplace(replicated, Level(*context_, transposed));
+        context_->Sub(differences, transposed, replicated);
+      } else {
+        stage1_diff_->Evaluate(context_, differences, input[index],
+                               interface_.GetEvkMap());
+      }
       differences = MultiplyPlainAndRescale(
           differences, pairwise_input_scale_);
       Ct comparisons = CompareAndAddHalf(
@@ -658,6 +698,7 @@ class NaiveBlockedRoutingEngine::Impl {
   EvkRequest rotation_requests_;
   int fresh_level_ = -1;
   double fresh_scale_ = 0.0;
+  bool use_factored_stage1_ = false;
   bool prepared_ = false;
 };
 

@@ -75,6 +75,11 @@ Explanation of each option. The default value for each option is denoted in **bo
 
 
 
+## FHE-MoE artifact
+
+See the [MoE examples](example/moe/README.md) for the experiment runner and
+plaintext correctness verification.
+
 ## Contact
 
 Please use GitHub issues for any suggestions.
