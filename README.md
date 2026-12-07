@@ -80,6 +80,11 @@ Explanation of each option. The default value for each option is denoted in **bo
 See the [MoE examples](example/moe/README.md) for the experiment runner and
 plaintext correctness verification.
 
+### Changes since paper submission
+
+- Added experiments for Qwen3-30B-A3B.
+- Fixed the main-result script to select the baseline configuration used in the paper's reported results.
+
 ## Contact
 
 Please use GitHub issues for any suggestions.
