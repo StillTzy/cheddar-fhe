@@ -3,6 +3,11 @@
 This checkout contains the Cheddar FHE backend and the MoE routing, sparse
 execution, and expert code used by the artifact.
 
+## Changes since paper submission
+
+- Added experiments for Qwen3-30B-A3B.
+- Fixed the main-result script to select the baseline configuration used in the paper's reported results.
+
 ## Requirements
 
 - NVIDIA GPU (Pascal or later) with at least 16 GB of DRAM
